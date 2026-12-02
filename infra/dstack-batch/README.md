@@ -72,6 +72,10 @@ gh workflow run deploy-batch.yml -R $R --ref main -f confirm=ptx-batch
   `ptx-batch-data` volume, and they expire on their own 2 h after create (sweep every 60 s). An upload in flight when
   the containers restart is cut; its client reads `GET /v1/transcriptions/{id}`, sees `awaiting_upload` and uploads the
   whole file again with a capability from an idempotent create replay (SPEC.md, post-acceptance contract).
+  One narrow race remains: an awaiting job whose upload completes after the drain check becomes `queued` and can be
+  claimed ahead of the restart. The restart re-queues it, or, when a provider call was in
+  flight, fails it as `provider_outcome_unknown` with no retry (ledger.ts, `recoverStaleClaims`). Re-check the
+  counts just ahead of the restart when a failed job would matter.
 - **Sizing `drain_timeout_minutes`** (1–300, default 60): queued and processing jobs hold audio and run one at a time,
   each bounded by the 240-min processing ceiling but typically far shorter. The worst case is
   `(queued + processing) × 240` minutes; the run prints it at drain start and warns when the
