@@ -15,11 +15,12 @@ name: Deploy ptx-batch
 #
 # Create order: deploy (a fresh install starts with admission closed) → health gate → admission gate (reports
 # closed) → open admission.
-# Update order: destructive-migration gate → drain admission → wait until no job is active → deploy → sync
+# Update order: destructive-migration gate → drain admission → wait until no queued or processing job remains
+# (jobs still awaiting an upload are not waited for) → deploy → sync
 # allowed_envs → health gate → admission gate (reports drain) → reopen admission. A failure after the drain leaves
 # admission in `drain` on purpose (see the runbook); a failed create leaves it closed.
-# Reopen-only order: resolve the existing CVM → running/gateway URL → health → admission gate (drain, no active jobs)
-# → open admission. No deploy, sealed-env write, allowed_envs sync or drain request.
+# Reopen-only order: resolve the existing CVM → running/gateway URL → health → admission gate (drain, no queued or
+# processing jobs) → open admission. No deploy, sealed-env write, allowed_envs sync or drain request.
 
 on:
   workflow_dispatch:
@@ -29,12 +30,12 @@ on:
         required: true
       drain_timeout_minutes:
         description: >-
-          Update only. Minutes (1-300) to wait for active jobs to reach 0 before deploying. Size it to the queue:
-          an accepted create may upload for up to 120 min, and each job then processes one at a time (ceiling
-          240 min each; typical far less). The run prints the worst case at drain start. On timeout admission
-          stays in drain.
+          Update only. Minutes (1-300) to wait for queued and processing jobs (the ones holding audio) to reach 0
+          before deploying. Jobs still waiting for an upload do not count: they sit in the ledger and the client
+          re-uploads after reading the job's status. Each processing job runs one at a time (ceiling 240 min each;
+          typical far less). The run prints the worst case at drain start. On timeout admission stays in drain.
         required: true
-        default: "130"
+        default: "60"
       reopen_only:
         description: Reopen admission without deploying
         type: boolean
@@ -238,15 +239,15 @@ jobs:
           body="$(admission -X PUT -d '{"mode":"drain"}')"
           jq -e '.mode == "drain"' <<<"$body" >/dev/null || { echo "::error title=Drain refused::admission did not report mode=drain"; exit 1; }
           read_counts "$body"
-          worst=$(( (awaiting > 0 ? 120 : 0) + (awaiting + queued + processing) * 240 ))
-          echo "draining: awaiting_upload=$awaiting queued=$queued processing=$processing; worst case ${worst} min (typical far less)"
+          worst=$(( (queued + processing) * 240 ))
+          echo "draining: queued=$queued processing=$processing; awaiting_upload=$awaiting is not waited for; worst case ${worst} min (typical far less)"
           if [ "$worst" -gt "$DRAIN_TIMEOUT_MINUTES" ]; then
             echo "::warning title=Drain may time out::worst case ${worst} min exceeds drain_timeout_minutes=${DRAIN_TIMEOUT_MINUTES}"
           fi
           deadline=$((SECONDS + DRAIN_TIMEOUT_MINUTES * 60))
           while :; do
             read_counts "$(admission)"
-            active=$((awaiting + queued + processing))
+            active=$((queued + processing))
             echo "active=$active (awaiting_upload=$awaiting queued=$queued processing=$processing)"
             [ "$active" -eq 0 ] && break
             if [ "$SECONDS" -ge "$deadline" ]; then
@@ -352,7 +353,7 @@ jobs:
               exit 1
             }
             read -r awaiting queued processing <<<"$counts"
-            if [ "$((awaiting + queued + processing))" -ne 0 ]; then
+            if [ "$((queued + processing))" -ne 0 ]; then
               echo "::error title=Admission gate::active jobs remain; admission remains drained"
               exit 1
             fi
