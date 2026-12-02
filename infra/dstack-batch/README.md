@@ -65,14 +65,18 @@ gh workflow run deploy-batch.yml -R $R --ref main -f confirm=ptx-batch
   create leaves admission closed. Record the CVM id it prints:
   `gh variable set PTX_BATCH_CVM_ID --env ptx-batch -R $R --body <id>`.
 - **Update**: destructive-migration gate (below) → `PUT /v1/admin/admission {"mode":"drain"}` → wait until
-  `awaiting_upload + queued + processing = 0` → `phala deploy --cvm-id … --wait` → allowed_envs sync → health gate
+  `queued + processing = 0` → `phala deploy --cvm-id … --wait` → allowed_envs sync → health gate
   (`/health/live`, then `checks.upload_transcription.ready`) → admission gate (reports `drain`) → `{"mode":"open"}`. A
   drain response without three non-negative integer counts fails the run (never read as drained).
-- **Sizing `drain_timeout_minutes`** (1–300, default 130): an accepted create may upload for up to 120 min, then jobs
-  process one at a time, each bounded by the 240-min processing ceiling but typically far shorter. The worst case is
-  `120 + (awaiting_upload + queued + processing) × 240` minutes; the run prints it at drain start and warns when the
+  Jobs in `awaiting_upload` are not waited for. They hold no audio, they live in the Postgres ledger on the
+  `ptx-batch-data` volume, and they expire on their own 2 h after create (sweep every 60 s). An upload in flight when
+  the containers restart is cut; its client reads `GET /v1/transcriptions/{id}`, sees `awaiting_upload` and uploads the
+  whole file again with a capability from an idempotent create replay (SPEC.md, post-acceptance contract).
+- **Sizing `drain_timeout_minutes`** (1–300, default 60): queued and processing jobs hold audio and run one at a time,
+  each bounded by the 240-min processing ceiling but typically far shorter. The worst case is
+  `(queued + processing) × 240` minutes; the run prints it at drain start and warns when the
   timeout is below it. Check the queue first (`GET /v1/admin/admission`) and size to what you see; with a deep queue,
-  drain ahead of time (`PUT … {"mode":"drain"}`) and dispatch once `active` is 0.
+  drain ahead of time (`PUT … {"mode":"drain"}`) and dispatch once `queued + processing` is 0.
   With TC-922 long recordings, ten serial jobs can exceed even the maximum 300-minute drain window: pause admission
   and drain to zero **before** the release window, then dispatch the update. The 4 h worker ceiling is unchanged.
 - A failure after the drain leaves admission in **drain**. Investigate, then reopen deliberately:
