@@ -100,7 +100,7 @@ export const EXPIRED_UPLOAD_GRACE_SECONDS = 15 * 60;
 export const STALE_CLAIM_SECONDS = 10 * 60;
 
 export interface ActiveJobStats {
-  /** Age in seconds of the oldest job per active status (null when none). awaiting_upload counts from creation, the others from the accepted upload. */
+  /** Age in seconds, floored to the minute, of the oldest job per active status (null when none). awaiting_upload counts from creation, the others from the accepted upload. */
   oldest_active_age_seconds: { awaiting_upload: number | null; queued: number | null; processing: number | null };
   /** Queued or processing jobs older than STUCK_JOB_SECONDS. */
   over_4h: { queued: number; processing: number };
@@ -125,7 +125,7 @@ export async function activeJobStats(db: DbOrTx): Promise<ActiveJobStats> {
     expiredAwaiting: count(sql`${status} = 'awaiting_upload' and ${transcriptions.uploadDeadlineAt} < now() - (${EXPIRED_UPLOAD_GRACE_SECONDS}::int * interval '1 second')`),
     staleClaims: count(sql`${status} = 'processing' and coalesce(${transcriptions.claimHeartbeatAt}, ${transcriptions.processingStartedAt}, ${transcriptions.createdAt}) < now() - (${STALE_CLAIM_SECONDS}::int * interval '1 second')`),
   }).from(transcriptions).where(inArray(status, [...ACTIVE_STATUSES]));
-  const seconds = (value: number | null | undefined) => (value === null || value === undefined ? null : Math.max(0, Math.floor(Number(value))));
+  const seconds = (value: number | null | undefined) => (value === null || value === undefined ? null : Math.max(0, Math.floor(Number(value) / 60) * 60));
   return {
     oldest_active_age_seconds: { awaiting_upload: seconds(row?.ageAwaiting), queued: seconds(row?.ageQueued), processing: seconds(row?.ageProcessing) },
     over_4h: { queued: Number(row?.overQueued ?? 0), processing: Number(row?.overProcessing ?? 0) },
