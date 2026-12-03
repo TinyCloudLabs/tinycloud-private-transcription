@@ -28,7 +28,7 @@
 # with a shared 186496800-byte cap; the explicit API budgets below reserve ten full-size jobs and three per day.
 services:
   api:
-    image: ghcr.io/tinycloudlabs/tinycloud-private-transcription/api:f84e2bfc56d672d10720fb4774ebbbf495aa9501@sha256:374cb86759b8ed8b0f23a8ea3ae2757fa5d70a2b099c3a4c6783403fa2d090c7
+    image: ghcr.io/tinycloudlabs/tinycloud-private-transcription/api:41e3105829cfb986cd15d51f3ebc171e5f23bbe0@sha256:6b972daf6e4264e29fd9ef78aebc6354b33d17c034732551c5ed873a29107de7
     restart: unless-stopped
     depends_on:
       postgres:
@@ -77,7 +77,7 @@ services:
         labels: tc.logship
         cache-disabled: "true"
   upload-worker:
-    image: ghcr.io/tinycloudlabs/tinycloud-private-transcription/api:f84e2bfc56d672d10720fb4774ebbbf495aa9501@sha256:374cb86759b8ed8b0f23a8ea3ae2757fa5d70a2b099c3a4c6783403fa2d090c7
+    image: ghcr.io/tinycloudlabs/tinycloud-private-transcription/api:41e3105829cfb986cd15d51f3ebc171e5f23bbe0@sha256:6b972daf6e4264e29fd9ef78aebc6354b33d17c034732551c5ed873a29107de7
     restart: unless-stopped
     command: ["bun", "run", "src/uploads/worker.ts"]
     depends_on:
