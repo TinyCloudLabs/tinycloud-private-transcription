@@ -299,6 +299,11 @@ user recordings and transcripts and has its own backup plan under TC-3490):
 - `/health` is `degraded` (503) when the worker is not live, the provider key is missing, the upload volume is at or above
   80%, or `retention_lag_seconds` exceeds 300. Logs are content-free JSON; `alert: true` marks operator faults (provider
   401/403/404, failed unlink, artifact reappearing after verified deletion, disk high-water, retention lag).
+- `/health` `checks.upload_transcription` also carries aggregates for a watcher, with no id, tenant or content (they never change
+  the status): `oldest_active_age_seconds` (per active status, `null` when none), `over_4h` (queued or processing jobs older
+  than 4 h, counted from the accepted upload), `expired_awaiting_upload` (past the upload deadline plus 15 minutes: the sweep
+  missed it) and `stale_claims` (processing jobs whose claim heartbeat is older than 10 minutes). Any non-zero `over_4h`,
+  `expired_awaiting_upload` or `stale_claims` is worth a page.
 - Logs are not public (`--no-public-logs`): `phala logs ptx-batch -f`, `phala logs ptx-batch --serial --tail 200`.
 - Go-live gate: create and verify separate Better Stack silence alerts for `svc=api` and `svc=worker`; do not open
   admission until both alerts are active.

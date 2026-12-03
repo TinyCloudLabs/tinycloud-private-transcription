@@ -8,7 +8,7 @@ import type { BatchContext } from "./context.ts";
 import { uploadCors } from "./cors.ts";
 import { BatchError } from "./errors.ts";
 import { isSimulatedCrash } from "./faults.ts";
-import { retentionLagSeconds } from "./ledger.ts";
+import { activeJobStats, retentionLagSeconds } from "./ledger.ts";
 import {
   ADMISSION_MODES,
   admissionMode,
@@ -165,8 +165,9 @@ function healthRoutes(ctx: BatchContext) {
   r.get("/health", async (c) => {
     const postgres = await ctx.db.execute(sql`select 1`).then(() => true, () => false);
     if (!postgres) return c.json({ status: "error", checks: { postgres } }, 503);
-    const [ready, mode, active, lag, used] = await Promise.all([
+    const [ready, mode, active, lag, used, stats] = await Promise.all([
       readiness(ctx), admissionMode(ctx.db), activeCounts(ctx.db), retentionLagSeconds(ctx.db), diskUsedPercent(ctx.config.uploadDir).catch(() => 100),
+      activeJobStats(ctx.db),
     ]);
     const lagging = lag > ctx.config.retention.retentionLagDegradedSeconds;
     const diskFull = used >= ctx.config.limits.diskHighWaterPercent;
@@ -183,6 +184,7 @@ function healthRoutes(ctx: BatchContext) {
           admission: mode,
           active,
           retention_lag_seconds: lag,
+          ...stats,
           disk: { used_percent: used, high_water_percent: ctx.config.limits.diskHighWaterPercent },
         },
       },

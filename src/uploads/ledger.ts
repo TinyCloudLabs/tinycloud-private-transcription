@@ -92,6 +92,48 @@ export async function retentionLagSeconds(db: DbOrTx): Promise<number> {
   return oldest ? Math.max(0, Math.floor((Date.now() - oldest.getTime()) / 1000)) : 0;
 }
 
+/** A queued or processing job is stuck past this age: the worker's 4 h processing ceiling. */
+export const STUCK_JOB_SECONDS = 4 * 3600;
+/** Grace after the upload deadline before an awaiting_upload job counts as one the sweep missed. */
+export const EXPIRED_UPLOAD_GRACE_SECONDS = 15 * 60;
+/** A processing job whose claim heartbeat is older than this has lost its worker. */
+export const STALE_CLAIM_SECONDS = 10 * 60;
+
+export interface ActiveJobStats {
+  /** Age in seconds of the oldest job per active status (null when none). awaiting_upload counts from creation, the others from the accepted upload. */
+  oldest_active_age_seconds: { awaiting_upload: number | null; queued: number | null; processing: number | null };
+  /** Queued or processing jobs older than STUCK_JOB_SECONDS. */
+  over_4h: { queued: number; processing: number };
+  /** awaiting_upload jobs past their upload deadline plus the grace: the sweep should have expired them. */
+  expired_awaiting_upload: number;
+  /** Processing jobs whose claim heartbeat is older than STALE_CLAIM_SECONDS. */
+  stale_claims: number;
+}
+
+/** Counts and ages only: no id, tenant, key, hash or error text leaves this query. */
+export async function activeJobStats(db: DbOrTx): Promise<ActiveJobStats> {
+  const status = transcriptions.status;
+  const start = sql`coalesce(${transcriptions.uploadedAt}, ${transcriptions.createdAt})`;
+  const age = (where: SQL) => sql<number | null>`extract(epoch from now() - min(${start}) filter (where ${where}))::float8`;
+  const count = (where: SQL) => sql<number>`count(*) filter (where ${where})::int`;
+  const [row] = await db.select({
+    ageAwaiting: age(sql`${status} = 'awaiting_upload'`),
+    ageQueued: age(sql`${status} = 'queued'`),
+    ageProcessing: age(sql`${status} = 'processing'`),
+    overQueued: count(sql`${status} = 'queued' and ${start} < now() - (${STUCK_JOB_SECONDS}::int * interval '1 second')`),
+    overProcessing: count(sql`${status} = 'processing' and ${start} < now() - (${STUCK_JOB_SECONDS}::int * interval '1 second')`),
+    expiredAwaiting: count(sql`${status} = 'awaiting_upload' and ${transcriptions.uploadDeadlineAt} < now() - (${EXPIRED_UPLOAD_GRACE_SECONDS}::int * interval '1 second')`),
+    staleClaims: count(sql`${status} = 'processing' and coalesce(${transcriptions.claimHeartbeatAt}, ${transcriptions.processingStartedAt}, ${transcriptions.createdAt}) < now() - (${STALE_CLAIM_SECONDS}::int * interval '1 second')`),
+  }).from(transcriptions).where(inArray(status, [...ACTIVE_STATUSES]));
+  const seconds = (value: number | null | undefined) => (value === null || value === undefined ? null : Math.max(0, Math.floor(Number(value))));
+  return {
+    oldest_active_age_seconds: { awaiting_upload: seconds(row?.ageAwaiting), queued: seconds(row?.ageQueued), processing: seconds(row?.ageProcessing) },
+    over_4h: { queued: Number(row?.overQueued ?? 0), processing: Number(row?.overProcessing ?? 0) },
+    expired_awaiting_upload: Number(row?.expiredAwaiting ?? 0),
+    stale_claims: Number(row?.staleClaims ?? 0),
+  };
+}
+
 export async function workerLive(ctx: BatchContext, db: DbOrTx = ctx.db, ownerId?: string): Promise<boolean> {
   const rows = await db.select({ id: transcriptionWorkers.id }).from(transcriptionWorkers)
     .where(and(sql`${transcriptionWorkers.observedAt} >= ${secondsAgo(ctx.config.worker.workerStaleSeconds)}`, ownerId ? eq(transcriptionWorkers.id, ownerId) : undefined))
