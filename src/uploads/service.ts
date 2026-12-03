@@ -35,9 +35,11 @@ export interface CreateTranscriptionInput {
   channel_labels: string[];
   /** Downmix to mono and label speaker turns (contract C2). Only accepted when `diarizationAvailable`. */
   diarize: boolean;
+  /** Diarize one channel (0 or 1) of a separate-channel stereo job while preserving channel separation. */
+  diarize_channel: 0 | 1 | null;
 }
 
-const CREATE_FIELDS = ["content_type", "byte_size", "sha256", "language", "channel_mode", "channel_labels", "diarize"];
+const CREATE_FIELDS = ["content_type", "byte_size", "sha256", "language", "channel_mode", "channel_labels", "diarize", "diarize_channel"];
 
 export function parseCreateBody(raw: unknown, maxBytes: number): CreateTranscriptionInput {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new BatchError("invalid_request", "Request body must be a JSON object");
@@ -58,17 +60,24 @@ export function parseCreateBody(raw: unknown, maxBytes: number): CreateTranscrip
   }
   const diarize = body.diarize ?? false;
   if (typeof diarize !== "boolean") throw new BatchError("invalid_request", "diarize must be a boolean");
+  const diarizeChannel = body.diarize_channel ?? null;
+  if (diarizeChannel !== null && diarizeChannel !== 0 && diarizeChannel !== 1) {
+    throw new BatchError("invalid_request", "diarize_channel must be 0 or 1");
+  }
   // Diarization works on a mono downmix, so it defaults to mixed and cannot be combined with separate channels.
   const channelMode = body.channel_mode ?? (diarize ? "mixed" : "separate");
   if (channelMode !== "separate" && channelMode !== "mixed") throw new BatchError("invalid_request", "channel_mode must be separate or mixed");
   if (diarize && channelMode === "separate") throw new BatchError("invalid_request", "diarize cannot be combined with channel_mode separate");
+  if (diarizeChannel !== null && (diarize || channelMode !== "separate")) {
+    throw new BatchError("invalid_request", "diarize_channel requires channel_mode separate and cannot be combined with diarize");
+  }
   const labels = body.channel_labels ?? ["Speaker 1", "Speaker 2"];
   if (!Array.isArray(labels) || labels.length < 1 || labels.length > 2 || !labels.every((label) => typeof label === "string" && LABEL.test(label))) {
     throw new BatchError("invalid_request", "channel_labels must be 1 or 2 strings of 1 to 64 printable characters");
   }
   return {
     content_type: body.content_type as UploadContentType, byte_size: body.byte_size, sha256: body.sha256, language, channel_mode: channelMode,
-    channel_labels: labels as string[], diarize,
+    channel_labels: labels as string[], diarize, diarize_channel: diarizeChannel,
   };
 }
 
@@ -80,8 +89,13 @@ const canonical = (value: unknown): string =>
  * The tenant is part of the hash: replaying another tenant's key is an idempotency_conflict, never a read.
  * `diarize: false` is left out so the hash of every request made before the field existed is unchanged.
  */
-export const hashCreateRequest = ({ diarize, ...input }: CreateTranscriptionInput, tenantRef: string) =>
-  createHash("sha256").update(canonical({ ...input, ...(diarize ? { diarize } : {}), tenant_ref: tenantRef })).digest("hex");
+export const hashCreateRequest = ({ diarize, diarize_channel, ...input }: CreateTranscriptionInput, tenantRef: string) =>
+  createHash("sha256").update(canonical({
+    ...input,
+    ...(diarize ? { diarize } : {}),
+    ...(diarize_channel !== null ? { diarize_channel } : {}),
+    tenant_ref: tenantRef,
+  })).digest("hex");
 
 /** Whether this deployment can diarize: enabled, and the sherpa-onnx install is present (src/uploads/diarize.ts). */
 export const diarizationAvailable = (ctx: BatchContext): boolean => ctx.diarizer !== null;
@@ -167,7 +181,7 @@ export async function createTranscription(
   idempotencyKey: string,
   input: CreateTranscriptionInput,
 ): Promise<CreateResult> {
-  if (input.diarize && !diarizationAvailable(ctx)) {
+  if ((input.diarize || input.diarize_channel !== null) && !diarizationAvailable(ctx)) {
     throw new BatchError("diarization_unavailable", "Speaker diarization is not available on this service");
   }
   const requestHash = hashCreateRequest(input, tenantRef);
@@ -236,6 +250,7 @@ export async function createTranscription(
         channelMode: input.channel_mode,
         channelLabels: input.channel_labels,
         diarize: input.diarize,
+        diarizeChannel: input.diarize_channel,
         uploadDeadlineAt: new Date(Date.now() + ctx.config.upload.deadlineSeconds * 1000),
       }).returning();
       return { job: job!, created: true, upload: await issueCapability(ctx, tx, job!) };

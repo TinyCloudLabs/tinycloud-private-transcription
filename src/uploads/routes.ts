@@ -66,6 +66,7 @@ function transcriptionRoutes(ctx: BatchContext) {
       max_channels: ctx.config.limits.maxChannels,
       content_types: CONTENT_TYPES,
       diarization: diarizationAvailable(ctx),
+      stereo_diarization: diarizationAvailable(ctx),
       transcript_ttl_seconds: ctx.config.retention.transcriptTtlSeconds,
       admission: await admissionMode(ctx.db),
       ready: ready.ready,
