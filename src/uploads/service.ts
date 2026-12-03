@@ -36,7 +36,7 @@ export interface CreateTranscriptionInput {
   /** Downmix to mono and label speaker turns (contract C2). Only accepted when `diarizationAvailable`. */
   diarize: boolean;
   /** Diarize one channel (0 or 1) of a separate-channel stereo job while preserving channel separation. */
-  diarize_channel: 0 | 1 | null;
+  diarize_channel?: 0 | 1;
 }
 
 const CREATE_FIELDS = ["content_type", "byte_size", "sha256", "language", "channel_mode", "channel_labels", "diarize", "diarize_channel"];
@@ -77,7 +77,8 @@ export function parseCreateBody(raw: unknown, maxBytes: number): CreateTranscrip
   }
   return {
     content_type: body.content_type as UploadContentType, byte_size: body.byte_size, sha256: body.sha256, language, channel_mode: channelMode,
-    channel_labels: labels as string[], diarize, diarize_channel: diarizeChannel,
+    channel_labels: labels as string[], diarize,
+    ...(diarizeChannel !== null ? { diarize_channel: diarizeChannel } : {}),
   };
 }
 
@@ -93,7 +94,7 @@ export const hashCreateRequest = ({ diarize, diarize_channel, ...input }: Create
   createHash("sha256").update(canonical({
     ...input,
     ...(diarize ? { diarize } : {}),
-    ...(diarize_channel !== null ? { diarize_channel } : {}),
+    ...(diarize_channel !== undefined ? { diarize_channel } : {}),
     tenant_ref: tenantRef,
   })).digest("hex");
 
@@ -181,7 +182,7 @@ export async function createTranscription(
   idempotencyKey: string,
   input: CreateTranscriptionInput,
 ): Promise<CreateResult> {
-  if ((input.diarize || input.diarize_channel !== null) && !diarizationAvailable(ctx)) {
+  if ((input.diarize || input.diarize_channel !== undefined) && !diarizationAvailable(ctx)) {
     throw new BatchError("diarization_unavailable", "Speaker diarization is not available on this service");
   }
   const requestHash = hashCreateRequest(input, tenantRef);
@@ -250,7 +251,7 @@ export async function createTranscription(
         channelMode: input.channel_mode,
         channelLabels: input.channel_labels,
         diarize: input.diarize,
-        diarizeChannel: input.diarize_channel,
+        diarizeChannel: input.diarize_channel ?? null,
         uploadDeadlineAt: new Date(Date.now() + ctx.config.upload.deadlineSeconds * 1000),
       }).returning();
       return { job: job!, created: true, upload: await issueCapability(ctx, tx, job!) };

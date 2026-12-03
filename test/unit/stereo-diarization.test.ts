@@ -32,7 +32,7 @@ describe("stereo single-channel diarization create validation", () => {
   test("preserves idempotency request hash when diarize_channel is absent and distinguishes when set", () => {
     const plain = parseCreateBody(VALID, 10_000_000);
     const stereo = parseCreateBody({ ...VALID, diarize_channel: 1 }, 10_000_000);
-    expect(plain.diarize_channel).toBeNull();
+    expect(plain.diarize_channel).toBeUndefined();
     expect(hashCreateRequest(plain, TENANT)).not.toBe(hashCreateRequest(stereo, TENANT));
   });
 });
