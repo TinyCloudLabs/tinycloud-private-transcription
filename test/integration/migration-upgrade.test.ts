@@ -464,7 +464,7 @@ test("0025 adds the VAD coverage columns without touching existing jobs, and the
     await before.$client.close();
 
     db = await runMigrations(databaseUrl.toString());
-    const [rowAfter] = await db.execute(sql`select to_jsonb(t) - 'vad_dropped_above_floor_pct' - 'vad_fallback' - 'vad_stats' as row,
+    const [rowAfter] = await db.execute(sql`select to_jsonb(t) - 'vad_dropped_above_floor_pct' - 'vad_fallback' - 'vad_stats' - 'diarize_channel' as row,
       vad_dropped_above_floor_pct, vad_fallback from transcriptions t`);
     expect(rowAfter).toEqual({ ...(rowBefore as object), vad_dropped_above_floor_pct: null, vad_fallback: null });
     // The old migrator ignores the newer journal; the old image's insert still works and leaves the columns null.
@@ -502,7 +502,7 @@ test("0026 persists VAD diagnostics additively; old jobs and old-image inserts r
     const [rowBefore] = await before.execute(sql`select to_jsonb(t) as row from transcriptions t`);
     await before.$client.close();
     db = await runMigrations(url.toString());
-    const [rowAfter] = await db.execute(sql`select to_jsonb(t) - 'vad_stats' as row, vad_stats from transcriptions t`);
+    const [rowAfter] = await db.execute(sql`select to_jsonb(t) - 'vad_stats' - 'diarize_channel' as row, vad_stats from transcriptions t`);
     expect(rowAfter).toEqual({ ...(rowBefore as object), vad_stats: null });
     const stats = { vad_mode: "quiet" as const, noise_floor_dbfs: -58, median_dbfs: -54, p99_dbfs: -38, speech_peak_s: 8.8, dropped_above_noise_pct: 0 };
     await db.update(transcriptions).set({ vadStats: sql`${JSON.stringify(stats)}::text::jsonb` }).where(eq(transcriptions.id, "trn_before"));
@@ -590,6 +590,42 @@ test("0022: batch jobs queued before diarization existed stay non-diarized", asy
     // The worker resumes it on the VAD path and assembles channel_N speakers, exactly as before.
     expect(await db.execute(sql`SELECT id, status, diarize FROM transcriptions`)).toEqual([{ id: "trn_legacy", status: "processing", diarize: false }]);
     expect(await db.execute(sql`SELECT ordinal, status, speaker FROM transcription_regions`)).toEqual([{ ordinal: 0, status: "pending", speaker: null }]);
+  } finally {
+    await db?.$client.close();
+    await admin.unsafe(`DROP DATABASE IF EXISTS "${databaseName}" WITH (FORCE)`);
+    await admin.close();
+    await rm(fixture, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("0032 adds diarize_channel additively; old jobs and old-image inserts remain compatible", async () => {
+  const databaseName = `ptx_stereo_diarize_${crypto.randomUUID().replaceAll("-", "")}`;
+  const url = new URL(config.databaseUrl); url.pathname = `/${databaseName}`;
+  const adminUrl = new URL(config.databaseUrl); adminUrl.pathname = "/postgres";
+  const admin = new SQL(adminUrl.toString());
+  const fixture = await productionMigrationsFixture(32);
+  let db: Db | undefined;
+  const insertJob = (target: Db, id: string) => target.execute(sql`insert into transcriptions (id, project_id, tenant_ref, status,
+    idempotency_key, request_hash, content_type, byte_size, sha256, channel_mode, channel_labels, upload_deadline_at)
+    values (${id}, 'upgrade', 'tenant', 'completed', ${id}, 'hash', 'audio/mpeg', 1, 'sha', 'separate', '["You","Remote"]'::jsonb, now())`);
+  try {
+    await admin.unsafe(`CREATE DATABASE "${databaseName}"`);
+    const before = createDb(url.toString());
+    await migrate(before, { migrationsFolder: fixture });
+    await before.execute(sql`insert into projects (id, name, webhook_secret) values ('upgrade', 'fixture', 'fixture')`);
+    await insertJob(before, "trn_before");
+    const [rowBefore] = await before.execute(sql`select to_jsonb(t) as row from transcriptions t`);
+    await before.$client.close();
+
+    db = await runMigrations(url.toString());
+    const [rowAfter] = await db.execute(sql`select to_jsonb(t) - 'diarize_channel' as row, diarize_channel from transcriptions t`);
+    expect(rowAfter).toEqual({ ...(rowBefore as object), diarize_channel: null });
+    await migrate(db, { migrationsFolder: fixture });
+    await insertJob(db, "trn_old_image");
+    expect(await db.execute(sql`select diarize_channel from transcriptions where id = 'trn_old_image'`)).toEqual([{ diarize_channel: null }]);
+    const migration = await readFile(join(migrationsSource, "0032_batch_stereo_diarization.sql"), "utf8");
+    expect(/^\s*(drop|truncate|delete|update)\b/im.test(migration)).toBe(false);
+    expect(/\b(default|not null)\b/i.test(migration)).toBe(false);
   } finally {
     await db?.$client.close();
     await admin.unsafe(`DROP DATABASE IF EXISTS "${databaseName}" WITH (FORCE)`);
