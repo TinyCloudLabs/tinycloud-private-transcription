@@ -225,6 +225,13 @@
       "when": 1795047252849,
       "tag": "0031_fresh_the_renegades",
       "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "7",
+      "when": 1796260151171,
+      "tag": "0032_batch_stereo_diarization",
+      "breakpoints": true
     }
   ]
 }

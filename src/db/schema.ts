@@ -251,6 +251,8 @@ export const transcriptions = pgTable(
     channelLabels: jsonb("channel_labels").$type<string[]>().notNull(),
     /** Downmixed to mono and split into speaker turns by the diarization stage (create `diarize: true`). */
     diarize: boolean("diarize").notNull().default(false),
+    /** Single channel (0 or 1) of a separate-channel stereo job split into speaker turns (create `diarize_channel`). */
+    diarizeChannel: integer("diarize_channel"),
     /** Absolute: an upload that has not been accepted by then fails upload_expired. */
     uploadDeadlineAt: timestamp("upload_deadline_at", { withTimezone: true }).notNull(),
     /** The single live PUT (serializes uploads). Heartbeats never extend past upload_lease_hard_expires_at. */

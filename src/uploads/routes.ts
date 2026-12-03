@@ -59,13 +59,15 @@ function transcriptionRoutes(ctx: BatchContext) {
 
   r.get("/capabilities", async (c) => {
     const ready = await readiness(ctx);
+    const diarization = diarizationAvailable(ctx);
     return c.json({
       max_bytes: ctx.config.limits.maxBytes,
       max_duration_seconds: ctx.config.limits.maxDurationSeconds,
       accepted_max_duration_seconds: ctx.config.limits.acceptedMaxDurationSeconds,
       max_channels: ctx.config.limits.maxChannels,
       content_types: CONTENT_TYPES,
-      diarization: diarizationAvailable(ctx),
+      diarization,
+      ...(diarization ? { stereo_diarization: true } : {}),
       transcript_ttl_seconds: ctx.config.retention.transcriptTtlSeconds,
       admission: await admissionMode(ctx.db),
       ready: ready.ready,

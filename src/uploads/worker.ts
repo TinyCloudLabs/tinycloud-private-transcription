@@ -201,7 +201,14 @@ async function runPipeline(ctx: BatchContext, job: TranscriptionRow, fence: Fenc
   let regions = await ctx.db.select().from(transcriptionRegions).where(eq(transcriptionRegions.transcriptionId, job.id))
     .orderBy(asc(transcriptionRegions.startMs), asc(transcriptionRegions.channel));
   if (regions.length === 0) {
-    const detected = job.diarize ? await diarizeTurns(ctx, job, fence, pcm[0]!, signal) : await vadRegions(ctx, job, fence, pcm);
+    const stereoDiarizeCh = job.diarizeChannel !== null && job.channelMode === "separate" && pcm.length === 2
+      ? job.diarizeChannel
+      : null;
+    const detected = job.diarize
+      ? await diarizeTurns(ctx, job, fence, pcm[0]!, signal)
+      : stereoDiarizeCh !== null
+        ? await diarizeStereoChannel(ctx, job, fence, pcm, stereoDiarizeCh, signal)
+        : await vadRegions(ctx, job, fence, pcm);
     if (detected === null) return;
     if (detected.regions.length === 0) {
       if (await failClaim(ctx, ctx.db, fence, "no_speech", "No speech was detected in the recording", {
@@ -341,6 +348,51 @@ async function diarizeTurns(ctx: BatchContext, job: TranscriptionRow, fence: Fen
     fallback: detection.fallback,
     stats: detection.stats,
   };
+}
+
+/**
+ * Separate-channel stereo job with one diarized channel (typically channel 1 = remote speakers):
+ * runs ordinary VAD on the non-diarized channel (channel 0 = Me) and the diarizer on `diarizedChannel`.
+ */
+async function diarizeStereoChannel(
+  ctx: BatchContext,
+  job: TranscriptionRow,
+  fence: Fence,
+  pcm: string[],
+  diarizedChannel: number,
+  signal: AbortSignal,
+): Promise<DetectedRegions | null> {
+  const otherChannel = diarizedChannel === 0 ? 1 : 0;
+  let segments: SpeakerSegment[];
+  try {
+    if (!ctx.diarizer) throw new Error("diarization is not available");
+    segments = await ctx.diarizer.diarize(pcm[diarizedChannel]!, signal);
+  } catch (error) {
+    if (signal.aborted) throw error;
+    await holdFence(ctx.db, fence);
+    ctx.log.error("batch diarization failed", { transcriptionId: job.id, stage: "diarize", installed: ctx.diarizer !== null, alert: true });
+    if (await failClaim(ctx, ctx.db, fence, "processing_failed", "Speaker diarization failed")) await cleanupJobFiles(ctx, job.id);
+    else throw new LostFence(job.id);
+    return null;
+  }
+  const energies = await Promise.all(pcm.map((path) => frameEnergies(path)));
+  const vad = { ...VAD, quiet: { ...VAD.quiet, enabled: ctx.config.vad.quietMode } };
+  const otherDetection = detectSpeech(energies[otherChannel]!, vad);
+  const diarizedDetection = detectDiarizedSpeech(segments, energies[diarizedChannel]!, vad);
+  const detections = [otherDetection, diarizedDetection];
+  if (!await guardCoverage(ctx, job, fence, detections)) return null;
+  const dropped = otherDetection.droppedFrames + diarizedDetection.droppedFrames;
+  const aboveFloor = otherDetection.aboveFloorFrames + diarizedDetection.aboveFloorFrames;
+  const fallback = otherDetection.fallback || diarizedDetection.fallback;
+  const regions = [
+    ...otherDetection.regions.map((region) => ({ ...region, channel: otherChannel, speaker: null as number | null })),
+    ...diarizedDetection.turns.map((turn) => ({ ...turn, channel: diarizedChannel })),
+  ].sort((a, b) => a.startMs - b.startMs || a.channel - b.channel);
+  const stats = summarizeVad([
+    { energies: energies[otherChannel]!, regions: otherDetection.regions, mode: otherDetection.stats.vad_mode },
+    { energies: energies[diarizedChannel]!, regions: diarizedDetection.turns, mode: diarizedDetection.stats.vad_mode },
+  ], vad);
+  return { regions, droppedAboveFloorPct: percent(dropped, aboveFloor), fallback, stats };
 }
 
 type Admission = { kind: "admitted"; attemptId: string } | { kind: "capacity" } | { kind: "settled" };
@@ -621,18 +673,41 @@ async function assemble(ctx: BatchContext, job: TranscriptionRow, fence: Fence) 
     const voicedMs = regions.reduce((sum, region) => sum + region.endMs - region.startMs, 0);
     const channels = job.channelMode === "separate" && job.channels === 2 ? [0, 1] : [0];
     const spoken = regions.filter((region) => (region.text ?? "").trim() !== "");
+    const stereoDiarizedCh = !job.diarize && job.diarizeChannel !== null && channels.length === 2 ? job.diarizeChannel : null;
     // Known speakers keep their first-appearance ids and names; Unknown takes the next available id.
     const order = new Map<number, number>();
     if (job.diarize) {
       for (const region of spoken) if (region.speaker !== UNKNOWN_SPEAKER && !order.has(region.speaker!)) order.set(region.speaker!, order.size);
       if (spoken.some((region) => region.speaker === UNKNOWN_SPEAKER)) order.set(UNKNOWN_SPEAKER, order.size);
+    } else if (stereoDiarizedCh !== null) {
+      const diarizedSpoken = spoken.filter((region) => region.channel === stereoDiarizedCh && region.speaker !== null);
+      for (const region of diarizedSpoken) if (region.speaker !== UNKNOWN_SPEAKER && !order.has(region.speaker!)) order.set(region.speaker!, order.size);
+      if (diarizedSpoken.some((region) => region.speaker === UNKNOWN_SPEAKER)) order.set(UNKNOWN_SPEAKER, order.size);
     }
+    const isStereoDiarized = stereoDiarizedCh !== null && order.size > 0;
     const speakers = job.diarize
       ? [...order].map(([speaker, n]) => ({ id: `speaker_${n}`, name: speaker === UNKNOWN_SPEAKER ? "Unknown speaker" : `Speaker ${n + 1}`, channel: 0 }))
-      : channels.map((channel) => ({ id: `channel_${channel}`, name: job.channelLabels[channel] ?? `Speaker ${channel + 1}`, channel }));
+      : isStereoDiarized
+        ? [
+          {
+            id: `channel_${stereoDiarizedCh === 0 ? 1 : 0}`,
+            name: job.channelLabels[stereoDiarizedCh === 0 ? 1 : 0] ?? `Speaker ${stereoDiarizedCh === 0 ? 2 : 1}`,
+            channel: stereoDiarizedCh === 0 ? 1 : 0,
+          },
+          ...[...order].map(([speaker, n]) => ({
+            id: `speaker_${n}`,
+            name: speaker === UNKNOWN_SPEAKER ? "Unknown speaker" : `Speaker ${n + 1}`,
+            channel: stereoDiarizedCh,
+          })),
+        ]
+        : channels.map((channel) => ({ id: `channel_${channel}`, name: job.channelLabels[channel] ?? `Speaker ${channel + 1}`, channel }));
     const segments = spoken.map((region, index) => ({
       id: `seg_${String(index + 1).padStart(4, "0")}`,
-      speaker_id: job.diarize ? `speaker_${order.get(region.speaker!)}` : `channel_${region.channel}`,
+      speaker_id: job.diarize
+        ? `speaker_${order.get(region.speaker!)}`
+        : isStereoDiarized && region.channel === stereoDiarizedCh && region.speaker !== null
+          ? `speaker_${order.get(region.speaker)}`
+          : `channel_${region.channel}`,
       channel: region.channel,
       start: region.startMs / 1000,
       end: region.endMs / 1000,
@@ -662,7 +737,7 @@ async function assemble(ctx: BatchContext, job: TranscriptionRow, fence: Fence) 
         provider: "tinfoil",
         model: ctx.provider!.model,
         channels: channels.length,
-        diarized: job.diarize,
+        diarized: job.diarize || isStereoDiarized,
         speakers,
         segments,
         text: segments.map((segment) => `${name.get(segment.speaker_id)}: ${segment.text}`).join("\n"),
