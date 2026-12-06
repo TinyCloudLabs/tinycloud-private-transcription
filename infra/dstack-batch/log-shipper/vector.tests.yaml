@@ -1003,3 +1003,43 @@ tests:
           tag: "ptx-batch.worker"
           log: "speaker 0 3.500 0.2808837890625 -0.28094482421875"
     no_outputs_from: [allowlist]
+  - name: "TC-4611: a biometrics match ships only its coded counts"
+    inputs:
+      - insert_at: allowlist
+        type: log
+        log_fields:
+          tag: "ptx-batch.api"
+          log: "{\"ts\":\"2026-12-06T10:00:00.000Z\",\"level\":\"info\",\"msg\":\"batch biometrics match\",\"stage\":\"biometrics\",\"correlationId\":\"0b4c2a8e-1f3d-4c5b-9a7e-2d6f8b0c1e3a\",\"track_count\":2,\"candidate_count\":5,\"matched_count\":1,\"abstained_count\":1,\"display_name\":\"name-probe\",\"delegate_id\":\"dlg-probe\",\"embedding_fp32_b64\":\"AAAAPwAAAL8=\",\"embedding\":[0.5,-0.5]}"
+    outputs:
+      - extract_from: allowlist
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.event, "batch_biometrics_match")
+              assert_eq!(.svc, "api")
+              assert_eq!(.stage, "biometrics")
+              assert_eq!(.track_count, 2)
+              assert_eq!(.candidate_count, 5)
+              assert_eq!(.matched_count, 1)
+              assert_eq!(.abstained_count, 1)
+              assert!(!exists(.display_name))
+              assert!(!exists(.delegate_id))
+              assert!(!exists(.embedding_fp32_b64))
+              assert!(!exists(.embedding))
+              assert!(!contains(encode_json(.), "probe"))
+  - name: "TC-4611: a biometrics refusal ships its code and drops counts it does not own"
+    inputs:
+      - insert_at: allowlist
+        type: log
+        log_fields:
+          tag: "ptx-batch.api"
+          log: "{\"ts\":\"2026-12-06T10:00:00.000Z\",\"level\":\"warn\",\"msg\":\"batch biometrics refused\",\"stage\":\"biometrics\",\"code\":\"biometrics_delegation_inactive\",\"track_count\":2,\"delegate_ids\":[\"dlg-probe\"]}"
+    outputs:
+      - extract_from: allowlist
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.event, "batch_biometrics_refused")
+              assert_eq!(.code, "biometrics_delegation_inactive")
+              assert!(!exists(.track_count))
+              assert!(!exists(.delegate_ids))

@@ -38,6 +38,9 @@ const sourceMessages: Record<string, string> = {
   "batch worker iteration failed": "batch_worker_iteration_failed",
   "batch worker started": "batch_worker_started",
   "batch worker heartbeat": "batch_worker_heartbeat",
+  "batch biometrics extract": "batch_biometrics_extract",
+  "batch biometrics match": "batch_biometrics_match",
+  "batch biometrics refused": "batch_biometrics_refused",
 };
 
 type FieldSpec = {
@@ -119,6 +122,7 @@ export function renderAllowlist(schema: Schema): string {
   const completion = "event == \"batch_job_finished\"";
   const heartbeat = "event == \"batch_worker_heartbeat\"";
   const dispatchFailure = "event == \"batch_job_failed_at_dispatch\"";
+  const biometricsMatch = "event == \"batch_biometrics_match\"";
   // Fields that only their own events may carry; everywhere else they are dropped.
   const eventScoped: Record<string, string> = {
     reason: `${dispatchFailure} || event == "batch_provider_blocked"`,
@@ -129,6 +133,10 @@ export function renderAllowlist(schema: Schema): string {
     awaiting_upload_jobs: heartbeat,
     oldest_queued_age_s: heartbeat,
     dropped_regions: "event == \"batch_region_ungrounded\"",
+    track_count: biometricsMatch,
+    candidate_count: biometricsMatch,
+    matched_count: biometricsMatch,
+    abstained_count: biometricsMatch,
   };
   for (const [name, spec] of fields) {
     const completionField = spec.nullable === true;
