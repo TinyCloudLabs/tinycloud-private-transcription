@@ -25,6 +25,11 @@ export type BatchErrorCode =
   | "upload_rejected"
   | "transcript_expired"
   | "not_found"
+  | "biometrics_consent_required"
+  | "biometrics_delegation_inactive"
+  | "biometrics_verification_unavailable"
+  | "biometrics_speech_out_of_range"
+  | "biometrics_template_incompatible"
   | "internal_error";
 
 const TABLE: Record<BatchErrorCode, { status: number; type: string }> = {
@@ -52,6 +57,12 @@ const TABLE: Record<BatchErrorCode, { status: number; type: string }> = {
   upload_rejected: { status: 422, type: "upload_error" },
   transcript_expired: { status: 410, type: "not_found_error" },
   not_found: { status: 404, type: "not_found_error" },
+  // Voiceprint endpoints (src/biometrics, Details: TC-4611).
+  biometrics_consent_required: { status: 403, type: "permission_error" },
+  biometrics_delegation_inactive: { status: 403, type: "permission_error" },
+  biometrics_verification_unavailable: { status: 503, type: "service_error" },
+  biometrics_speech_out_of_range: { status: 422, type: "audio_error" },
+  biometrics_template_incompatible: { status: 422, type: "invalid_request_error" },
   internal_error: { status: 500, type: "internal_error" },
 };
 
@@ -60,6 +71,8 @@ export interface BatchErrorExtra {
   id?: string;
   status?: string;
   job_error?: { type: string; code: string; message: string };
+  /** Caller-supplied delegate ids whose delegation could not be confirmed active (never biometric data). */
+  delegate_ids?: string[];
 }
 
 export class BatchError extends Error {

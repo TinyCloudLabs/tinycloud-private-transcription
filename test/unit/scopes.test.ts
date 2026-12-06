@@ -7,8 +7,8 @@ const entry = (overrides: Record<string, unknown> = {}) => ({ id: "tinychat-batc
 const parse = (value: unknown) => parseBootstrapKeys(JSON.stringify(value));
 
 describe("parseScopes", () => {
-  test("knows exactly the meeting, transcription and admin scopes; keys default to meetings only", () => {
-    expect([...API_KEY_SCOPES]).toEqual(["meetings:*", "transcriptions:*", "admin:*"]);
+  test("knows exactly the meeting, transcription, admin and biometrics scopes; keys default to meetings only", () => {
+    expect([...API_KEY_SCOPES]).toEqual(["meetings:*", "transcriptions:*", "admin:*", "biometrics:*"]);
     expect([...DEFAULT_KEY_SCOPES]).toEqual(["meetings:*"]);
   });
 
