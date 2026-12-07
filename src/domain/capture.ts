@@ -61,7 +61,7 @@ export function joinDiagnosticsOf(
   const rawReason = typeof reason === "string" ? reason : typeof detail === "string" ? detail : "";
   const explicit = /\bcode=(selector_not_found|join_refused|join_exception)\b/.exec(rawReason)?.[1] as JoinErrorCode | undefined;
   const code: JoinErrorCode | undefined = explicit
-    ?? (/^google_join_refused:/.test(rawReason) ? "join_refused"
+    ?? (/^google_(?:meet_)?join_refused:/.test(rawReason) ? "join_refused"
       : failureStage === "joining" && completionReason === "join_failure" ? "join_exception" : undefined);
   if (!code) return {};
   if (code !== "selector_not_found") return { join_error_code: code };

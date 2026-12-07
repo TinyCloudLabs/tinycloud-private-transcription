@@ -2,6 +2,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import { sql } from "drizzle-orm";
 import { meetings } from "../../src/db/schema.ts";
 import type { CaptureDiagnostics } from "../../src/domain/capture.ts";
+import type { VexaTranscriptionResponse } from "../../src/providers/vexa/types.ts";
+import { observeCapture } from "../../src/services/capture.ts";
 import { joinHealth24h, summarizeJoinHealth } from "../../src/services/join-health.ts";
 import { startHarness, type Harness } from "./harness.ts";
 
@@ -29,7 +31,9 @@ async function seed(rows: Seed[], extra: Partial<typeof meetings.$inferInsert> =
   await h.ctx.db.insert(meetings).values(inserted.map((r) => ({
     id: r.id, projectId: "demo", platform: r.platform ?? "jitsi", meetingUrl: "https://jitsi.local/JoinHealth",
     status: r.status, createdAt: new Date(r.at.getTime() - 600_000), endedAt: r.at, completedAt: r.status === "completed" ? r.at : null,
-    captureDiagnostics: { provider_status: r.status, ...r.capture } as CaptureDiagnostics, ...extra,
+    // Bind jsonb as text before casting so Bun.SQL stores a JSONB object rather than a JSON string.
+    captureDiagnostics: sql<CaptureDiagnostics>`${JSON.stringify({ provider_status: r.status, ...r.capture })}::text::jsonb`,
+    ...extra,
   })));
   return inserted;
 }
@@ -81,15 +85,20 @@ describe("GET /health checks.join_health_24h", () => {
   test("health and the meeting view leak no identities or provider text", async () => {
     const CANARY = `canary${run}`;
     const [failed] = await seed([{
-      status: "failed", ageHours: 1,
-      capture: {
-        failure_stage: "joining", join_error_code: "selector_not_found", join_label_mask: 8,
-        last_error: { reason: `code=selector_not_found label_mask=8 ${CANARY}-reason` },
-      },
+      status: "failed", ageHours: 1, platform: "google_meet", capture: { provider_status: "joining" },
     }], {
       meetingUrl: `https://jitsi.local/${CANARY}-url`, botName: `${CANARY}-bot`, metadata: { tenant: `${CANARY}-meta` },
       errorCode: "join_failed", errorMessage: `${CANARY}-error`, webhookUrl: `https://hooks.invalid/${CANARY}-hook`,
     });
+    const [row] = await h.ctx.db.select().from(meetings).where(sql`${meetings.id} = ${failed!.id}`);
+    await observeCapture(h.ctx, row!, {
+      id: 42, platform: "google_meet", native_meeting_id: `${CANARY}-native`, constructed_meeting_url: null,
+      status: "failed", start_time: null, end_time: null, segments: [],
+      data: {
+        failure_stage: "joining",
+        last_error: { reason: `capture failed (stage=joining code=selector_not_found label_mask=8) ${CANARY}-reason` },
+      },
+    } as unknown as VexaTranscriptionResponse);
     const { status, body } = await health();
     expect(status).toBe(200);
     expect(body.checks.join_health_24h).toMatchObject({ selector_not_found: 1, consecutive_join_failures: 1, last_label_mask: 8 });
