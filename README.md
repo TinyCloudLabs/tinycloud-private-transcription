@@ -219,6 +219,8 @@ curl -s -X DELETE $API/v1/meetings/$ID -H "Authorization: Bearer $KEY"
 curl -s $API/health   # {"status":"ok","checks":{postgres,redis,vexa,bot_capacity:{running,max},transcription_provider}}
 ```
 
+`checks.join_health_24h` reports rolling 24h aggregates for bot meetings: `completed`, `selector_not_found`, `join_refused`, `join_exception`, `consecutive_join_failures`, and `last_label_mask`. It holds counts only (no meeting IDs, URLs, or text), is `null` when unavailable, and never changes the status code.
+
 With the mock Vexa you drive the lifecycle yourself:
 
 ```bash

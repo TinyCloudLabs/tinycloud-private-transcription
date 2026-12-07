@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { captureObservation } from "../../src/domain/capture.ts";
+import { captureObservation, clientCaptureView, MAX_JOIN_LABEL_MASK, type CaptureDiagnostics } from "../../src/domain/capture.ts";
 import type { VexaTranscriptionResponse } from "../../src/providers/vexa/types.ts";
 
 describe("capture diagnostics", () => {
@@ -53,5 +53,72 @@ describe("capture diagnostics", () => {
     expect(capture.completion_reason).toBe("unknown");
     expect(capture.started_at).toBeNull();
     expect(JSON.stringify(capture)).not.toMatch(/secret|private/);
+  });
+});
+
+const failedJoin = (data: Record<string, unknown>, status = "failed") =>
+  captureObservation({ id: 1, status, segments: [], data } as unknown as VexaTranscriptionResponse);
+const CANARY = "CANARY-7f3a https://meet.invalid/abc-defg-hij Bot Name tenant_label";
+
+describe("join diagnostics", () => {
+  test("parses an explicit selector_not_found code and its label mask", () => {
+    const capture = failedJoin({ failure_stage: "joining", last_error: { reason: `code=selector_not_found label_mask=8 ${CANARY}` } });
+    expect(capture.join_error_code).toBe("selector_not_found");
+    expect(capture.join_label_mask).toBe(8);
+    expect(JSON.stringify(capture)).not.toMatch(/CANARY|meet\.invalid|Bot Name|tenant_label/);
+  });
+
+  test.each(["join_refused", "join_exception"] as const)("parses an explicit %s code without a label mask", (code) => {
+    const capture = failedJoin({ last_error: { reason: `${CANARY} code=${code} label_mask=8` } });
+    expect(capture.join_error_code).toBe(code);
+    expect(capture.join_label_mask).toBeUndefined();
+    expect(JSON.stringify(capture)).not.toContain("CANARY");
+  });
+
+  test.each(["google_join_refused:", "google_meet_join_refused:"])("maps %s discriminator to join_refused", (prefix) => {
+    const capture = failedJoin({ last_error: { reason: `${prefix} ${CANARY}` } });
+    expect(capture.join_error_code).toBe("join_refused");
+    expect(JSON.stringify(capture)).not.toContain("CANARY");
+  });
+
+  test("the discriminator must lead the reason", () => {
+    expect(failedJoin({ last_error: { reason: `${CANARY} google_join_refused: x` } }).join_error_code).toBeUndefined();
+    expect(failedJoin({ last_error: { reason: `${CANARY} google_meet_join_refused: x` } }).join_error_code).toBeUndefined();
+  });
+
+  test("a legacy joining/join_failure failure is a join_exception", () => {
+    const capture = failedJoin({ failure_stage: "joining", completion_reason: "join_failure", last_error: { reason: CANARY } });
+    expect(capture.join_error_code).toBe("join_exception");
+    expect(JSON.stringify(capture)).not.toContain("CANARY");
+  });
+
+  test("falls back to join_evidence.detail when last_error.reason is absent", () => {
+    const capture = failedJoin({ join_evidence: { detail: `code=selector_not_found label_mask=${MAX_JOIN_LABEL_MASK}` } });
+    expect(capture.join_error_code).toBe("selector_not_found");
+    expect(capture.join_label_mask).toBe(MAX_JOIN_LABEL_MASK);
+    expect(failedJoin({ join_evidence: { detail: 42 } }).join_error_code).toBeUndefined();
+  });
+
+  test.each(["-1", "1073741824", "99999999999", "8.5", "0x8", "abc", ""])("ignores malformed or out-of-range label_mask=%s", (mask) => {
+    const capture = failedJoin({ last_error: { reason: `code=selector_not_found label_mask=${mask}` } });
+    expect(capture.join_error_code).toBe("selector_not_found");
+    expect(capture.join_label_mask).toBeUndefined();
+  });
+
+  test("rejects unknown codes and only reads failed captures", () => {
+    expect(failedJoin({ last_error: { reason: "code=selector_not_foundx" } }).join_error_code).toBeUndefined();
+    expect(failedJoin({ last_error: { reason: "code=private_thing" } }).join_error_code).toBeUndefined();
+    const live = failedJoin({ last_error: { reason: "code=selector_not_found label_mask=8" } }, "joining");
+    expect(live.join_error_code).toBeUndefined();
+    expect(live.join_label_mask).toBeUndefined();
+  });
+
+  test.each([true, false])("clientCaptureView(needsHelpEnabled=%p) withholds internal join diagnostics", (enabled) => {
+    const stored: CaptureDiagnostics = { provider_status: "failed", failure_stage: "joining", join_error_code: "selector_not_found", join_label_mask: 8 };
+    const view = clientCaptureView(stored, enabled);
+    expect(view).not.toHaveProperty("join_error_code");
+    expect(view).not.toHaveProperty("join_label_mask");
+    expect(view).toMatchObject({ provider_status: "failed", failure_stage: "joining" });
+    expect(stored.join_error_code).toBe("selector_not_found");
   });
 });

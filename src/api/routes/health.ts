@@ -4,6 +4,7 @@ import { Hono } from "hono";
 import type { AppContext } from "../../context.ts";
 import { TinfoilTranscriptionProvider } from "../../providers/transcription/tinfoil.ts";
 import { attributedWorkerReady } from "../../services/attributed-transcription.ts";
+import { joinHealth24h } from "../../services/join-health.ts";
 import { diskUsedPercent } from "../../uploads/storage.ts";
 
 export function healthRoutes(ctx: AppContext) {
@@ -19,11 +20,13 @@ export function healthRoutes(ctx: AppContext) {
     return c.json({ status: postgres && redis ? "ok" : "error", checks: { postgres, redis } }, postgres && redis ? 200 : 503);
   });
   r.get("/health", async (c) => {
-    const [postgres, redis, vexa, diskUsed] = await Promise.all([
+    const [postgres, redis, vexa, diskUsed, joinHealth] = await Promise.all([
       ctx.db.execute(sql`select 1`).then(() => true, () => false),
       ctx.redis.ping().then(() => true, () => false),
       ctx.vexa.botStatus().then((s) => ({ ok: true, running_bots: s.running_bots.length }), () => ({ ok: false, running_bots: null })),
       diskUsedPercent(ctx.config.disk.path).catch(() => null),
+      // Fail-open: an unavailable aggregate reports null and never changes the status code.
+      joinHealth24h(ctx.db).catch(() => null),
     ]);
     const signal = signalReadiness(
       ctx.config.signal.healthPaths,
@@ -53,6 +56,8 @@ export function healthRoutes(ctx: AppContext) {
           signal,
           // Informational (TC-904): a full disk is an operator alarm, not a reason to fail readiness.
           disk: { used_percent: diskUsed, high_water_percent: ctx.config.disk.highWaterPercent, ok: diskUsed !== null && diskUsed < ctx.config.disk.highWaterPercent },
+          // Informational: rolling 24h join drift aggregates for bot meetings; never affects readiness.
+          join_health_24h: joinHealth,
         },
       },
       // Status-only deployment checks must fail closed when the enabled attributed path cannot
