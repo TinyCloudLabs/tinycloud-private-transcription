@@ -75,14 +75,15 @@ describe("join diagnostics", () => {
     expect(JSON.stringify(capture)).not.toContain("CANARY");
   });
 
-  test("maps the google_join_refused discriminator to join_refused", () => {
-    const capture = failedJoin({ last_error: { reason: `google_join_refused: ${CANARY}` } });
+  test.each(["google_join_refused:", "google_meet_join_refused:"])("maps %s discriminator to join_refused", (prefix) => {
+    const capture = failedJoin({ last_error: { reason: `${prefix} ${CANARY}` } });
     expect(capture.join_error_code).toBe("join_refused");
     expect(JSON.stringify(capture)).not.toContain("CANARY");
   });
 
   test("the discriminator must lead the reason", () => {
     expect(failedJoin({ last_error: { reason: `${CANARY} google_join_refused: x` } }).join_error_code).toBeUndefined();
+    expect(failedJoin({ last_error: { reason: `${CANARY} google_meet_join_refused: x` } }).join_error_code).toBeUndefined();
   });
 
   test("a legacy joining/join_failure failure is a join_exception", () => {
