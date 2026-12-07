@@ -32,7 +32,7 @@
 services:
   # ─── ours ────────────────────────────────────────────────────────────────────────────────────
   api:
-    image: ghcr.io/tinycloudlabs/tinycloud-private-transcription/api:f2fd057027c80da257455064cd7d73f5cdad590c@sha256:e73d927d3cd5969c1ba52dee836243eb62db7537fc69f6e836476cc4a9ccdc2c
+    image: ghcr.io/tinycloudlabs/tinycloud-private-transcription/api:7b62e629c2c7120975e30cf99912c5b0d8cb20b0@sha256:e792f48b244917024afd15c329f83b5caa2e1a63fc6f9aa79acd27cbe3b8561a
     # VEXA_API_KEY is minted at first boot by `vexa-provision` (below) into a shared volume.
     command: ["sh", "-c", "for i in $(seq 1 60); do [ -s /run/vexa/api-key ] && [ -s /run/signal-capability/capability-key ] && break; sleep 2; done; [ -s /run/vexa/api-key ] && [ -s /run/signal-capability/capability-key ] || exit 1; export VEXA_API_KEY=$(cat /run/vexa/api-key) SIGNAL_CAPABILITY_KEY=$(cat /run/signal-capability/capability-key); exec bun run src/api/server.ts"]
     restart: unless-stopped
@@ -100,7 +100,7 @@ services:
     networks: [ptx, vexa]
 
   worker:
-    image: ghcr.io/tinycloudlabs/tinycloud-private-transcription/api:f2fd057027c80da257455064cd7d73f5cdad590c@sha256:e73d927d3cd5969c1ba52dee836243eb62db7537fc69f6e836476cc4a9ccdc2c
+    image: ghcr.io/tinycloudlabs/tinycloud-private-transcription/api:7b62e629c2c7120975e30cf99912c5b0d8cb20b0@sha256:e792f48b244917024afd15c329f83b5caa2e1a63fc6f9aa79acd27cbe3b8561a
     command: ["sh", "-c", "for i in $(seq 1 60); do [ -s /run/vexa/api-key ] && [ -s /run/signal-capability/capability-key ] && [ -s /run/signal-control-1/token ] && break; sleep 2; done; [ -s /run/vexa/api-key ] && [ -s /run/signal-capability/capability-key ] && [ -s /run/signal-control-1/token ] || exit 1; export VEXA_API_KEY=$(cat /run/vexa/api-key) SIGNAL_CAPABILITY_KEY=$(cat /run/signal-capability/capability-key); exec bun run src/worker/index.ts"]
     restart: unless-stopped
     environment:
