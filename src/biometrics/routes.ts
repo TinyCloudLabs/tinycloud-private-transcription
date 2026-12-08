@@ -139,13 +139,22 @@ export function biometricsRoutes(deps: BiometricsDeps, correlationOf: (c: Contex
       if (speech.seconds < min || speech.seconds > max) {
         throw new BatchError("biometrics_speech_out_of_range", `Enrollment audio must contain ${min} to ${max} seconds of active speech`);
       }
-      const embedding = await extractor.extract(speech.voiced, BIOMETRIC_SAMPLE_RATE);
-      scrub.push(embedding);
-      if (embedding.length !== extractor.dim || !embedding.every(Number.isFinite)) throw new Error("extractor output invalid");
-      l2Normalize(embedding);
+      // Pool enrollment over the same window length as matching so templates and probes share one distribution.
+      const pooled = new Float32Array(extractor.dim);
+      scrub.push(pooled);
+      for (const window of poolWindows(speech.voiced, config.scoring.poolWindowSecs)) {
+        const embedding = await extractor.extract(window, BIOMETRIC_SAMPLE_RATE);
+        scrub.push(embedding);
+        if (embedding.length !== extractor.dim || !embedding.every(Number.isFinite)) throw new Error("extractor output invalid");
+        l2Normalize(embedding);
+        for (let i = 0; i < pooled.length; i++) pooled[i] = pooled[i]! + embedding[i]!;
+        embedding.fill(0);
+      }
+      speech.voiced.fill(0);
+      l2Normalize(pooled);
       const voiceprint: Voiceprint = {
         schema: VOICEPRINT_SCHEMA,
-        embedding_fp32_b64: encodeEmbedding(embedding),
+        embedding_fp32_b64: encodeEmbedding(pooled),
         dim: extractor.dim,
         model_id: extractor.modelId,
         model_version: extractor.modelVersion,

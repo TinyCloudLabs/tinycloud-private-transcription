@@ -8,6 +8,14 @@ export interface BiometricsConfig {
   modelId: string;
   /** Empty: the extractor's own version. */
   modelVersion: string;
+  /** Runtime paths and execution limits for native sherpa-onnx speaker embedding extractors (TitaNet-S). */
+  runtime: {
+    embedBin: string;
+    modelPath: string;
+    ortConfigPath: string;
+    threads: number;
+    timeoutMs: number;
+  };
   /** External delegation status endpoint. Empty: every candidate is unconfirmed, so every match is refused (fail-closed). */
   delegationVerifyUrl: string;
   delegationVerifyTimeoutMs: number;
@@ -44,8 +52,15 @@ function numberEnv(name: string, fallback: number, min: number, max: number): nu
 export function biometricsConfigFromEnv(): BiometricsConfig {
   return {
     enabled: process.env.BIOMETRICS_ENABLED === "true",
-    modelId: process.env.BIOMETRICS_MODEL_ID?.trim() || "tinycloud-spectral-stats",
+    modelId: process.env.BIOMETRICS_MODEL_ID?.trim() || "nemo-en-titanet-small",
     modelVersion: process.env.BIOMETRICS_MODEL_VERSION?.trim() ?? "",
+    runtime: {
+      embedBin: process.env.BIOMETRICS_EMBED_BIN?.trim() || "/opt/sherpa-onnx/embed",
+      modelPath: process.env.BIOMETRICS_MODEL_PATH?.trim() || "/opt/sherpa-onnx/models/embedding.onnx",
+      ortConfigPath: process.env.BIOMETRICS_ORT_CONFIG?.trim() || "/opt/sherpa-onnx/models/onnxruntime.config",
+      threads: Math.floor(numberEnv("BIOMETRICS_THREADS", 1, 1, 16)),
+      timeoutMs: numberEnv("BIOMETRICS_EMBED_TIMEOUT_MS", 30_000, 1_000, 120_000),
+    },
     delegationVerifyUrl: process.env.BIOMETRICS_DELEGATION_VERIFY_URL?.trim() ?? "",
     delegationVerifyTimeoutMs: numberEnv("BIOMETRICS_DELEGATION_VERIFY_TIMEOUT_MS", 5_000, 100, 60_000),
     limits: {
@@ -59,7 +74,7 @@ export function biometricsConfigFromEnv(): BiometricsConfig {
     },
     scoring: {
       poolWindowSecs: 3,
-      minConfidence: numberEnv("BIOMETRICS_MIN_CONFIDENCE", 0.75, 0, 1),
+      minConfidence: numberEnv("BIOMETRICS_MIN_CONFIDENCE", 0.60, 0, 1),
       minMargin: numberEnv("BIOMETRICS_MIN_MARGIN", 0.05, 0, 1),
     },
   };

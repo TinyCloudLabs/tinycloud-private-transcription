@@ -3,10 +3,10 @@ import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
-import { decodeClip, voicedSpeech, zeroAll } from "../../src/biometrics/audio.ts";
+import { decodeClip, normalizeSpeechGain, voicedSpeech, zeroAll } from "../../src/biometrics/audio.ts";
 import { biometricsConfigFromEnv, type BiometricsConfig } from "../../src/biometrics/config.ts";
 import { failClosedVerifier, httpDelegationVerifier, type BiometricDelegationVerifier, type DelegationStatus } from "../../src/biometrics/delegations.ts";
-import { extractorFromConfig, SpectralStatsExtractor, type VoiceprintExtractor } from "../../src/biometrics/extractor.ts";
+import { extractorFromConfig, SpectralStatsExtractor, TitaNetSmallExtractor, type EmbedRunner, type VoiceprintExtractor } from "../../src/biometrics/extractor.ts";
 import { biometricsFromEnv, biometricsRoutes, type BiometricsDeps } from "../../src/biometrics/routes.ts";
 import { decide, encodeEmbedding, l2Normalize, openPlainTemplate, VOICEPRINT_SCHEMA, type TemplateOpener } from "../../src/biometrics/voiceprint.ts";
 import { hashApiKey } from "../../src/api/auth.ts";
@@ -268,10 +268,16 @@ describe("BIOMETRICS_ENABLED feature flag", () => {
     expect(res.json).toEqual({ error: "biometrics_disabled" });
   });
 
-  test("model selection: the default model is runnable and unknown ids or versions fail at startup", () => {
-    const extractor = extractorFromConfig({ modelId: "tinycloud-spectral-stats", modelVersion: "" });
-    expect([extractor.modelId, extractor.modelVersion, extractor.dim]).toEqual(["tinycloud-spectral-stats", "1", 64]);
+  test("model selection: TitaNet-S is the default, SpectralStats remains registered, and unknown ids/versions fail at startup", () => {
+    const defaults = biometricsConfigFromEnv();
+    expect(defaults.modelId).toBe("nemo-en-titanet-small");
+    expect(defaults.scoring.minConfidence).toBe(0.60);
+    const titanet = extractorFromConfig({ modelId: "nemo-en-titanet-small", modelVersion: "" });
+    expect([titanet.modelId, titanet.modelVersion, titanet.dim]).toEqual(["nemo-en-titanet-small", "1", 192]);
+    const spectral = extractorFromConfig({ modelId: "tinycloud-spectral-stats", modelVersion: "" });
+    expect([spectral.modelId, spectral.modelVersion, spectral.dim]).toEqual(["tinycloud-spectral-stats", "1", 64]);
     expect(() => extractorFromConfig({ modelId: "nope", modelVersion: "" })).toThrow("Unknown BIOMETRICS_MODEL_ID");
+    expect(() => extractorFromConfig({ modelId: "nemo-en-titanet-small", modelVersion: "9" })).toThrow();
     expect(() => extractorFromConfig({ modelId: "tinycloud-spectral-stats", modelVersion: "9" })).toThrow();
   });
 });
@@ -434,8 +440,8 @@ describe("POST /v1/biometrics/voiceprint/extract", () => {
     const { post } = makeApp({ extractor });
     const res = await post("extract", enroll(VOICE_A(10)));
     expect(res.status).toBe(200);
-    expect(seen.inputs.length).toBe(1);
-    expect(seen.inputs[0]!.length).toBeGreaterThan(RATE * 9);
+    expect(seen.inputs.length).toBeGreaterThanOrEqual(3);
+    expect(seen.inputs.reduce((sum, buf) => sum + buf.length, 0)).toBeGreaterThan(RATE * 9);
     expect(allZero(seen.inputs)).toBe(true);
     expect(allZero(seen.outputs)).toBe(true);
   });
@@ -745,6 +751,76 @@ describe("in-memory audio helpers", () => {
     const speech = voicedSpeech(concat(level(1_000, 4), new Int16Array(6 * RATE)));
     expect(speech.seconds).toBe(4);
     expect(speech.voiced.length).toBe(4 * RATE);
+  });
+
+  test("normalizeSpeechGain boosts quiet -59 dBFS mic audio without clipping and leaves silence untouched", () => {
+    // Simulate a quiet -59 dBFS laptop microphone (~0.0011 RMS).
+    const quiet = Float32Array.from({ length: RATE }, (_, i) => 0.0015 * Math.sin((2 * Math.PI * 200 * i) / RATE));
+    const boosted = normalizeSpeechGain(quiet);
+    const boostedRms = Math.sqrt(boosted.reduce((s, v) => s + v * v, 0) / boosted.length);
+    const boostedPeak = boosted.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+    expect(boostedRms).toBeGreaterThan(0.05);
+    expect(boostedPeak).toBeLessThanOrEqual(0.9001);
+    boosted.fill(0);
+
+    // Silence stays zero.
+    const silent = new Float32Array(1_000);
+    const silentOut = normalizeSpeechGain(silent);
+    expect(allZero([silentOut])).toBe(true);
+  });
+});
+
+describe("TitaNetSmallExtractor (sherpa-onnx stdin/stdout protocol)", () => {
+  test("gain-normalizes PCM, pipes float32 over stdin, parses 192-dim float32 output, and zeroes scratch buffers", async () => {
+    let seenStdin: Uint8Array | null = null;
+    let seenArgs: string[] = [];
+    let returnedOut: Uint8Array | null = null;
+    const runner: EmbedRunner = async ({ args, stdinBytes }) => {
+      seenArgs = args;
+      seenStdin = stdinBytes;
+      // Verify stdin contains boosted float32 samples before returning.
+      const view = new DataView(stdinBytes.buffer, stdinBytes.byteOffset, stdinBytes.byteLength);
+      let peak = 0;
+      for (let i = 0; i < stdinBytes.byteLength / 4; i++) peak = Math.max(peak, Math.abs(view.getFloat32(i * 4, true)));
+      expect(peak).toBeGreaterThan(0.05);
+
+      const outBytes = new Uint8Array(TitaNetSmallExtractor.DIM * 4);
+      const outView = new DataView(outBytes.buffer);
+      for (let i = 0; i < TitaNetSmallExtractor.DIM; i++) outView.setFloat32(i * 4, i === 0 ? 3 : i === 1 ? 4 : 0, true);
+      returnedOut = outBytes;
+      return outBytes;
+    };
+
+    const extractor = new TitaNetSmallExtractor({ runner, threads: 2 });
+    const quiet = Float32Array.from({ length: RATE }, (_, i) => 0.0015 * Math.sin((2 * Math.PI * 180 * i) / RATE));
+    const embedding = await extractor.extract(quiet, RATE);
+    expect(seenArgs).toEqual(["/opt/sherpa-onnx/models/embedding.onnx", "/opt/sherpa-onnx/models/onnxruntime.config", "2", "16000"]);
+    expect(embedding.length).toBe(192);
+    expect(embedding[0]).toBe(3);
+    expect(embedding[1]).toBe(4);
+    // Both stdinBytes and rawOut must be wiped to zero in finally.
+    expect(allZero([seenStdin!, returnedOut!])).toBe(true);
+    embedding.fill(0);
+  });
+
+  test("rejects truncated, NaN, or zero-norm output and still zeroes buffers", async () => {
+    let capturedStdin: Uint8Array | null = null;
+    const badLength: EmbedRunner = async ({ stdinBytes }) => {
+      capturedStdin = stdinBytes;
+      return new Uint8Array(12);
+    };
+    await expect(new TitaNetSmallExtractor({ runner: badLength }).extract(new Float32Array(RATE).fill(0.1), RATE)).rejects.toThrow("byte length");
+    expect(allZero([capturedStdin!])).toBe(true);
+
+    const nanOut: EmbedRunner = async () => {
+      const buf = new Uint8Array(TitaNetSmallExtractor.DIM * 4);
+      new DataView(buf.buffer).setFloat32(0, Number.NaN, true);
+      return buf;
+    };
+    await expect(new TitaNetSmallExtractor({ runner: nanOut }).extract(new Float32Array(RATE).fill(0.1), RATE)).rejects.toThrow("non-finite");
+
+    const zeroOut: EmbedRunner = async () => new Uint8Array(TitaNetSmallExtractor.DIM * 4);
+    await expect(new TitaNetSmallExtractor({ runner: zeroOut }).extract(new Float32Array(RATE).fill(0.1), RATE)).rejects.toThrow("zero-norm");
   });
 });
 
