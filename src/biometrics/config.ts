@@ -21,6 +21,12 @@ export interface BiometricsConfig {
   /** Optional bearer token sent to `delegationVerifyUrl` (matches OpenKey's `BIOMETRICS_DELEGATION_VERIFY_TOKEN`). */
   delegationVerifyToken: string;
   delegationVerifyTimeoutMs: number;
+  /** Optional 32-byte AES-256-GCM key used to seal/open `tinycloud.biometrics.voiceprint.sealed/v1` templates in RAM. */
+  sealKey: Uint8Array | null;
+  /** When true, `/match` refuses plain v1 templates and requires sealed templates (requires `sealKey`). */
+  requireSealed: boolean;
+  /** Optional 32-byte HMAC secret for short-lived browser `tcbm_*` match tokens. */
+  matchTokenSecret: Uint8Array | null;
   limits: {
     /** Active (voiced) speech an enrollment clip must contain. */
     minEnrollSpeechSecs: number;
@@ -51,7 +57,30 @@ function numberEnv(name: string, fallback: number, min: number, max: number): nu
   return value;
 }
 
+const HEX_64 = /^[0-9a-fA-F]{64}$/;
+const BASE64_32 = /^[A-Za-z0-9+/_-]{43,44}={0,2}$/;
+
+/** Parses a 32-byte secret key from 64 hex chars or 32-byte base64/base64url. Returns null when unset/empty. */
+export function parseKey32Env(name: string, raw: string | undefined): Uint8Array | null {
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed) return null;
+  if (HEX_64.test(trimmed)) return new Uint8Array(Buffer.from(trimmed, "hex"));
+  if (BASE64_32.test(trimmed)) {
+    const normalized = trimmed.replace(/-/g, "+").replace(/_/g, "/");
+    const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, "=");
+    const buf = Buffer.from(padded, "base64");
+    if (buf.byteLength === 32) return new Uint8Array(buf);
+  }
+  throw new Error(`${name} must be 32 bytes encoded as 64 hex characters or base64/base64url`);
+}
+
 export function biometricsConfigFromEnv(): BiometricsConfig {
+  const sealKey = parseKey32Env("BIOMETRICS_SEAL_KEY", process.env.BIOMETRICS_SEAL_KEY);
+  const requireSealed = process.env.BIOMETRICS_REQUIRE_SEALED === "true";
+  if (requireSealed && !sealKey) {
+    throw new Error("BIOMETRICS_REQUIRE_SEALED=true requires BIOMETRICS_SEAL_KEY");
+  }
+  const matchTokenSecret = parseKey32Env("BIOMETRICS_MATCH_TOKEN_SECRET", process.env.BIOMETRICS_MATCH_TOKEN_SECRET);
   return {
     enabled: process.env.BIOMETRICS_ENABLED === "true",
     modelId: process.env.BIOMETRICS_MODEL_ID?.trim() || "nemo-en-titanet-small",
@@ -66,6 +95,9 @@ export function biometricsConfigFromEnv(): BiometricsConfig {
     delegationVerifyUrl: process.env.BIOMETRICS_DELEGATION_VERIFY_URL?.trim() ?? "",
     delegationVerifyToken: process.env.BIOMETRICS_DELEGATION_VERIFY_TOKEN?.trim() ?? "",
     delegationVerifyTimeoutMs: numberEnv("BIOMETRICS_DELEGATION_VERIFY_TIMEOUT_MS", 5_000, 100, 60_000),
+    sealKey,
+    requireSealed,
+    matchTokenSecret,
     limits: {
       minEnrollSpeechSecs: 5,
       maxEnrollSpeechSecs: 30,

@@ -57,3 +57,29 @@ export function uploadCors(entries: readonly string[]): MiddlewareHandler {
     if (allow) c.res.headers.set("Access-Control-Allow-Origin", origin);
   };
 }
+
+/**
+ * CORS for `POST /v1/biometrics/voiceprint/match`, allowing browsers to POST audio tracks directly to PTX with
+ * a short-lived `tcbm_*` match capability in `Authorization` (never cookies).
+ */
+export function biometricsMatchCors(entries: readonly string[]): MiddlewareHandler {
+  if (entries.length === 0) return async (_c, next) => next();
+  const allowed = corsOriginMatcher(entries);
+  return async (c, next) => {
+    const origin = c.req.header("origin");
+    const allow = origin !== undefined && allowed(origin);
+    if (c.req.method === "OPTIONS") {
+      const headers = new Headers({ Vary: "Origin" });
+      if (allow) {
+        headers.set("Access-Control-Allow-Origin", origin);
+        headers.set("Access-Control-Allow-Methods", "POST, OPTIONS");
+        headers.set("Access-Control-Allow-Headers", "Authorization, Content-Type");
+        headers.set("Access-Control-Max-Age", "600");
+      }
+      return new Response(null, { status: 204, headers });
+    }
+    await next();
+    c.res.headers.append("Vary", "Origin");
+    if (allow) c.res.headers.set("Access-Control-Allow-Origin", origin);
+  };
+}
