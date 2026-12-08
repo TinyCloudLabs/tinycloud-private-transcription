@@ -18,6 +18,8 @@ export interface BiometricsConfig {
   };
   /** External delegation status endpoint. Empty: every candidate is unconfirmed, so every match is refused (fail-closed). */
   delegationVerifyUrl: string;
+  /** Optional bearer token sent to `delegationVerifyUrl` (matches OpenKey's `BIOMETRICS_DELEGATION_VERIFY_TOKEN`). */
+  delegationVerifyToken: string;
   delegationVerifyTimeoutMs: number;
   limits: {
     /** Active (voiced) speech an enrollment clip must contain. */
@@ -62,6 +64,7 @@ export function biometricsConfigFromEnv(): BiometricsConfig {
       timeoutMs: numberEnv("BIOMETRICS_EMBED_TIMEOUT_MS", 30_000, 1_000, 120_000),
     },
     delegationVerifyUrl: process.env.BIOMETRICS_DELEGATION_VERIFY_URL?.trim() ?? "",
+    delegationVerifyToken: process.env.BIOMETRICS_DELEGATION_VERIFY_TOKEN?.trim() ?? "",
     delegationVerifyTimeoutMs: numberEnv("BIOMETRICS_DELEGATION_VERIFY_TIMEOUT_MS", 5_000, 100, 60_000),
     limits: {
       minEnrollSpeechSecs: 5,
