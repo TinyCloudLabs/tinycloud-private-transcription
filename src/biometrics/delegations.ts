@@ -27,13 +27,20 @@ export const failClosedVerifier: BiometricDelegationVerifier = {
  * Asks an external endpoint: `POST {url}` with `{"project_id","delegate_ids":[...]}`, expecting
  * `{"delegations":[{"delegate_id","status":"active"|"revoked"}]}`. Any other answer is `unknown`.
  */
-export function httpDelegationVerifier(url: string, timeoutMs: number, fetchImpl: typeof fetch = fetch): BiometricDelegationVerifier {
+export function httpDelegationVerifier(
+  url: string,
+  timeoutMs: number,
+  fetchImpl: typeof fetch = fetch,
+  bearerToken = "",
+): BiometricDelegationVerifier {
   return {
     async verify({ projectId, delegateIds }) {
       const statuses = new Map<string, DelegationStatus>(delegateIds.map((id) => [id, "unknown"]));
+      const headers: Record<string, string> = { "content-type": "application/json" };
+      if (bearerToken) headers.authorization = `Bearer ${bearerToken}`;
       const response = await fetchImpl(url, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers,
         body: JSON.stringify({ project_id: projectId, delegate_ids: delegateIds }),
         signal: AbortSignal.timeout(timeoutMs),
       });
@@ -49,6 +56,12 @@ export function httpDelegationVerifier(url: string, timeoutMs: number, fetchImpl
   };
 }
 
-export function verifierFromConfig(config: { delegationVerifyUrl: string; delegationVerifyTimeoutMs: number }): BiometricDelegationVerifier {
-  return config.delegationVerifyUrl ? httpDelegationVerifier(config.delegationVerifyUrl, config.delegationVerifyTimeoutMs) : failClosedVerifier;
+export function verifierFromConfig(config: {
+  delegationVerifyUrl: string;
+  delegationVerifyToken?: string;
+  delegationVerifyTimeoutMs: number;
+}): BiometricDelegationVerifier {
+  return config.delegationVerifyUrl
+    ? httpDelegationVerifier(config.delegationVerifyUrl, config.delegationVerifyTimeoutMs, fetch, config.delegationVerifyToken ?? "")
+    : failClosedVerifier;
 }
