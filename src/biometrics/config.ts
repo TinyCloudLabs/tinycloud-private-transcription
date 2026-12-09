@@ -75,14 +75,15 @@ export function parseKey32Env(name: string, raw: string | undefined): Uint8Array
 }
 
 export function biometricsConfigFromEnv(): BiometricsConfig {
+  const enabled = process.env.BIOMETRICS_ENABLED === "true";
   const sealKey = parseKey32Env("BIOMETRICS_SEAL_KEY", process.env.BIOMETRICS_SEAL_KEY);
   const requireSealed = process.env.BIOMETRICS_REQUIRE_SEALED === "true";
-  if (requireSealed && !sealKey) {
+  if (enabled && requireSealed && !sealKey) {
     throw new Error("BIOMETRICS_REQUIRE_SEALED=true requires BIOMETRICS_SEAL_KEY");
   }
   const matchTokenSecret = parseKey32Env("BIOMETRICS_MATCH_TOKEN_SECRET", process.env.BIOMETRICS_MATCH_TOKEN_SECRET);
   return {
-    enabled: process.env.BIOMETRICS_ENABLED === "true",
+    enabled,
     modelId: process.env.BIOMETRICS_MODEL_ID?.trim() || "nemo-en-titanet-small",
     modelVersion: process.env.BIOMETRICS_MODEL_VERSION?.trim() ?? "",
     runtime: {

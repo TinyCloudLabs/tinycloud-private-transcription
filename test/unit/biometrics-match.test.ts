@@ -1052,3 +1052,30 @@ describe("short-lived browser biometrics match tokens and CORS", () => {
     expect(mintWithMatchToken.status).toBe(401);
   });
 });
+
+describe("biometricsConfigFromEnv sealed-key guard", () => {
+  test("allows BIOMETRICS_REQUIRE_SEALED=true without BIOMETRICS_SEAL_KEY while BIOMETRICS_ENABLED is false, and throws once enabled", () => {
+    const prev = {
+      BIOMETRICS_ENABLED: process.env.BIOMETRICS_ENABLED,
+      BIOMETRICS_REQUIRE_SEALED: process.env.BIOMETRICS_REQUIRE_SEALED,
+      BIOMETRICS_SEAL_KEY: process.env.BIOMETRICS_SEAL_KEY,
+    };
+    try {
+      process.env.BIOMETRICS_ENABLED = "false";
+      process.env.BIOMETRICS_REQUIRE_SEALED = "true";
+      process.env.BIOMETRICS_SEAL_KEY = "";
+      const off = biometricsConfigFromEnv();
+      expect(off.enabled).toBe(false);
+      expect(off.requireSealed).toBe(true);
+      expect(off.sealKey).toBeNull();
+
+      process.env.BIOMETRICS_ENABLED = "true";
+      expect(() => biometricsConfigFromEnv()).toThrow("BIOMETRICS_REQUIRE_SEALED=true requires BIOMETRICS_SEAL_KEY");
+    } finally {
+      for (const [k, v] of Object.entries(prev)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+});

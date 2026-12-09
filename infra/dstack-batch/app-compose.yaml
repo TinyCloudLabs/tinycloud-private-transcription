@@ -51,8 +51,14 @@ services:
       BATCH_TENANT_DAILY_BYTES: "559490400"
       BATCH_UPLOAD_MAX_PUT_SECONDS: "1800"
       BATCH_UPLOAD_MIN_BYTES_PER_SECOND: "32768"
-      BATCH_CORS_ORIGINS: "https://tinycloud.chat,https://tinycloud.one,https://home.tinycloud.xyz,https://tinychat-4jq.pages.dev,https://*.tinychat-4jq.pages.dev,tauri://localhost,http://tauri.localhost,capacitor://localhost,https://localhost"
+      BATCH_CORS_ORIGINS: "https://tinycloud.chat,https://tinycloud.one,https://one.tinycloud.xyz,https://home.tinycloud.xyz,https://tinychat-4jq.pages.dev,https://*.tinychat-4jq.pages.dev,tauri://localhost,http://tauri.localhost,capacitor://localhost,https://localhost"
       BATCH_DIARIZATION_ENABLED: "true"
+      # Track 1 biometrics (opt-in voiceprints). Defaults off until BIOMETRICS_ENABLED=true and keys are provisioned.
+      BIOMETRICS_ENABLED: "${BIOMETRICS_ENABLED:-false}"
+      BIOMETRICS_REQUIRE_SEALED: "${BIOMETRICS_REQUIRE_SEALED:-true}"
+      BIOMETRICS_SEAL_KEY: "${BIOMETRICS_SEAL_KEY:-}"
+      BIOMETRICS_DELEGATION_VERIFY_URL: "${BIOMETRICS_DELEGATION_VERIFY_URL:-}"
+      BIOMETRICS_DELEGATION_VERIFY_TOKEN: "${BIOMETRICS_DELEGATION_VERIFY_TOKEN:-}"
       LOG_LEVEL: info
     ports:
       - "8080:8080"

@@ -109,6 +109,11 @@ jobs:
           PTX_BOOTSTRAP_KEYS: ${{ secrets.PTX_BOOTSTRAP_KEYS }}
           PTX_BATCH_ADMIN_KEY: ${{ secrets.PTX_BATCH_ADMIN_KEY }}
           BETTERSTACK_SOURCE_TOKEN: ${{ secrets.BETTERSTACK_SOURCE_TOKEN }}
+          BIOMETRICS_ENABLED: ${{ vars.BIOMETRICS_ENABLED || 'false' }}
+          BIOMETRICS_REQUIRE_SEALED: ${{ vars.BIOMETRICS_REQUIRE_SEALED || 'true' }}
+          BIOMETRICS_SEAL_KEY: ${{ secrets.BIOMETRICS_SEAL_KEY }}
+          BIOMETRICS_DELEGATION_VERIFY_URL: ${{ vars.BIOMETRICS_DELEGATION_VERIFY_URL }}
+          BIOMETRICS_DELEGATION_VERIFY_TOKEN: ${{ secrets.BIOMETRICS_DELEGATION_VERIFY_TOKEN }}
         run: |
           set -euo pipefail
           fail() { echo "::error title=Deploy refused::$1"; exit 1; }
@@ -161,6 +166,11 @@ jobs:
             printf '%s\n' "BATCH_TINFOIL_API_KEY=$BATCH_TINFOIL_API_KEY"
             printf '%s\n' "PTX_BOOTSTRAP_KEYS=$PTX_BOOTSTRAP_KEYS"
             printf '%s\n' "BETTERSTACK_SOURCE_TOKEN=$BETTERSTACK_SOURCE_TOKEN"
+            printf '%s\n' "BIOMETRICS_ENABLED=${BIOMETRICS_ENABLED:-false}"
+            printf '%s\n' "BIOMETRICS_REQUIRE_SEALED=${BIOMETRICS_REQUIRE_SEALED:-true}"
+            printf '%s\n' "BIOMETRICS_SEAL_KEY=${BIOMETRICS_SEAL_KEY:-}"
+            printf '%s\n' "BIOMETRICS_DELEGATION_VERIFY_URL=${BIOMETRICS_DELEGATION_VERIFY_URL:-}"
+            printf '%s\n' "BIOMETRICS_DELEGATION_VERIFY_TOKEN=${BIOMETRICS_DELEGATION_VERIFY_TOKEN:-}"
           } > "$ENV_FILE"
           docker compose -f "$COMPOSE" --env-file "$ENV_FILE" config --quiet
           echo "ENV_FILE=$ENV_FILE" >> "$GITHUB_ENV"
