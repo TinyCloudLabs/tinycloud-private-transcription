@@ -18,7 +18,7 @@ export const generateApiKey = () => `${KEY_PREFIX}${randomBytes(24).toString("ba
  * group; the `:*` suffix is naming only. There is no global wildcard and no prefix matching, so
  * `*`, `meetings`, or `meetings:read` grant nothing.
  */
-export const API_KEY_SCOPES = ["meetings:*", "transcriptions:*", "admin:*"] as const;
+export const API_KEY_SCOPES = ["meetings:*", "transcriptions:*", "admin:*", "biometrics:*"] as const;
 export type ApiKeyScope = (typeof API_KEY_SCOPES)[number];
 
 /** Scopes of a key minted without explicit scopes. Every key created before enforcement holds meetings:* (migration 0016). */

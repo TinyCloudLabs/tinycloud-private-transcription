@@ -51,8 +51,14 @@ services:
       BATCH_TENANT_DAILY_BYTES: "559490400"
       BATCH_UPLOAD_MAX_PUT_SECONDS: "1800"
       BATCH_UPLOAD_MIN_BYTES_PER_SECOND: "32768"
-      BATCH_CORS_ORIGINS: "https://tinycloud.chat,https://tinycloud.one,https://home.tinycloud.xyz,https://tinychat-4jq.pages.dev,https://*.tinychat-4jq.pages.dev,tauri://localhost,http://tauri.localhost,capacitor://localhost,https://localhost"
+      BATCH_CORS_ORIGINS: "https://tinycloud.chat,https://tinycloud.one,https://one.tinycloud.xyz,https://home.tinycloud.xyz,https://tinychat-4jq.pages.dev,https://*.tinychat-4jq.pages.dev,tauri://localhost,http://tauri.localhost,capacitor://localhost,https://localhost"
       BATCH_DIARIZATION_ENABLED: "true"
+      # Track 1 biometrics (opt-in voiceprints). Defaults off until BIOMETRICS_ENABLED=true and keys are provisioned.
+      BIOMETRICS_ENABLED: "${BIOMETRICS_ENABLED:-false}"
+      BIOMETRICS_REQUIRE_SEALED: "${BIOMETRICS_REQUIRE_SEALED:-true}"
+      BIOMETRICS_SEAL_KEY: "${BIOMETRICS_SEAL_KEY:-}"
+      BIOMETRICS_DELEGATION_VERIFY_URL: "${BIOMETRICS_DELEGATION_VERIFY_URL:-}"
+      BIOMETRICS_DELEGATION_VERIFY_TOKEN: "${BIOMETRICS_DELEGATION_VERIFY_TOKEN:-}"
       LOG_LEVEL: info
     ports:
       - "8080:8080"
@@ -292,6 +298,9 @@ services:
               else if msg == "batch worker iteration failed" { "batch_worker_iteration_failed" }
               else if msg == "batch worker started" { "batch_worker_started" }
               else if msg == "batch worker heartbeat" { "batch_worker_heartbeat" }
+              else if msg == "batch biometrics extract" { "batch_biometrics_extract" }
+              else if msg == "batch biometrics match" { "batch_biometrics_match" }
+              else if msg == "batch biometrics refused" { "batch_biometrics_refused" }
               else { abort }
               out = {"svc": svc, "event": event}
               value = get(j, ["level"]) ?? null
@@ -331,7 +340,7 @@ services:
                 if !is_null(value) {
                   if is_string(value) {
                     string_value = to_string(value) ?? ""
-                    if includes(["create","cancel","delete","health","api_unhandled","admission","upload","deletion","claim_recovery","reconcile","vad","diarize","pipeline","fence","dispatch","heartbeat","sweep","loop"], string_value) { out.stage = string_value }
+                    if includes(["create","cancel","delete","health","api_unhandled","admission","upload","deletion","claim_recovery","reconcile","vad","diarize","pipeline","fence","dispatch","heartbeat","sweep","loop","biometrics"], string_value) { out.stage = string_value }
                   }
                 }
               }
@@ -340,7 +349,7 @@ services:
                 if !is_null(value) {
                   if is_string(value) {
                     string_value = to_string(value) ?? ""
-                    if includes(["invalid_request","diarization_unavailable","unauthorized","insufficient_scope","idempotency_conflict","transcription_not_found","active_transcription_exists","recording_too_large","quota_exceeded","service_busy","service_paused","service_unavailable","upload_capability_limit","upload_capability_invalid","upload_capability_expired","upload_length_mismatch","unsupported_media_type","upload_in_progress","upload_interrupted","upload_rejected","transcript_expired","not_found","internal_error","upload_expired","upload_integrity_failed","invalid_audio","recording_too_long","unsupported_recording","no_speech","provider_unavailable","provider_outcome_unknown","processing_timeout","processing_failed","transcription_failed","cancelled"], string_value) { out.code = string_value }
+                    if includes(["invalid_request","diarization_unavailable","unauthorized","insufficient_scope","idempotency_conflict","transcription_not_found","active_transcription_exists","recording_too_large","quota_exceeded","service_busy","service_paused","service_unavailable","upload_capability_limit","upload_capability_invalid","upload_capability_expired","upload_length_mismatch","unsupported_media_type","upload_in_progress","upload_interrupted","upload_rejected","transcript_expired","not_found","biometrics_consent_required","biometrics_delegation_inactive","biometrics_verification_unavailable","biometrics_speech_out_of_range","biometrics_template_incompatible","internal_error","upload_expired","upload_integrity_failed","invalid_audio","recording_too_long","unsupported_recording","no_speech","provider_unavailable","provider_outcome_unknown","processing_timeout","processing_failed","transcription_failed","cancelled"], string_value) { out.code = string_value }
                   }
                 }
                 value = get(j, ["alert"]) ?? null
@@ -416,6 +425,42 @@ services:
                   numeric_value, conversion_err = to_int(value)
                   if conversion_err == null {
                     if numeric_value >= 0 && numeric_value <= 1000 { out.dropped_regions = numeric_value }
+                  }
+                }
+              }
+              if event == "batch_biometrics_match" {
+                value = get(j, ["track_count"]) ?? null
+                if is_integer(value) {
+                  numeric_value, conversion_err = to_int(value)
+                  if conversion_err == null {
+                    if numeric_value >= 0 && numeric_value <= 30 { out.track_count = numeric_value }
+                  }
+                }
+              }
+              if event == "batch_biometrics_match" {
+                value = get(j, ["candidate_count"]) ?? null
+                if is_integer(value) {
+                  numeric_value, conversion_err = to_int(value)
+                  if conversion_err == null {
+                    if numeric_value >= 0 && numeric_value <= 30 { out.candidate_count = numeric_value }
+                  }
+                }
+              }
+              if event == "batch_biometrics_match" {
+                value = get(j, ["matched_count"]) ?? null
+                if is_integer(value) {
+                  numeric_value, conversion_err = to_int(value)
+                  if conversion_err == null {
+                    if numeric_value >= 0 && numeric_value <= 30 { out.matched_count = numeric_value }
+                  }
+                }
+              }
+              if event == "batch_biometrics_match" {
+                value = get(j, ["abstained_count"]) ?? null
+                if is_integer(value) {
+                  numeric_value, conversion_err = to_int(value)
+                  if conversion_err == null {
+                    if numeric_value >= 0 && numeric_value <= 30 { out.abstained_count = numeric_value }
                   }
                 }
               }
