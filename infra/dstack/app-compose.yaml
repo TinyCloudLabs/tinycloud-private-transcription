@@ -32,7 +32,7 @@
 services:
   # ─── ours ────────────────────────────────────────────────────────────────────────────────────
   api:
-    image: ghcr.io/tinycloudlabs/tinycloud-private-transcription/api:f2fd057027c80da257455064cd7d73f5cdad590c@sha256:e73d927d3cd5969c1ba52dee836243eb62db7537fc69f6e836476cc4a9ccdc2c
+    image: ghcr.io/tinycloudlabs/tinycloud-private-transcription/api:7b62e629c2c7120975e30cf99912c5b0d8cb20b0@sha256:e792f48b244917024afd15c329f83b5caa2e1a63fc6f9aa79acd27cbe3b8561a
     # VEXA_API_KEY is minted at first boot by `vexa-provision` (below) into a shared volume.
     command: ["sh", "-c", "for i in $(seq 1 60); do [ -s /run/vexa/api-key ] && [ -s /run/signal-capability/capability-key ] && break; sleep 2; done; [ -s /run/vexa/api-key ] && [ -s /run/signal-capability/capability-key ] || exit 1; export VEXA_API_KEY=$(cat /run/vexa/api-key) SIGNAL_CAPABILITY_KEY=$(cat /run/signal-capability/capability-key); exec bun run src/api/server.ts"]
     restart: unless-stopped
@@ -100,7 +100,7 @@ services:
     networks: [ptx, vexa]
 
   worker:
-    image: ghcr.io/tinycloudlabs/tinycloud-private-transcription/api:f2fd057027c80da257455064cd7d73f5cdad590c@sha256:e73d927d3cd5969c1ba52dee836243eb62db7537fc69f6e836476cc4a9ccdc2c
+    image: ghcr.io/tinycloudlabs/tinycloud-private-transcription/api:7b62e629c2c7120975e30cf99912c5b0d8cb20b0@sha256:e792f48b244917024afd15c329f83b5caa2e1a63fc6f9aa79acd27cbe3b8561a
     command: ["sh", "-c", "for i in $(seq 1 60); do [ -s /run/vexa/api-key ] && [ -s /run/signal-capability/capability-key ] && [ -s /run/signal-control-1/token ] && break; sleep 2; done; [ -s /run/vexa/api-key ] && [ -s /run/signal-capability/capability-key ] && [ -s /run/signal-control-1/token ] || exit 1; export VEXA_API_KEY=$(cat /run/vexa/api-key) SIGNAL_CAPABILITY_KEY=$(cat /run/signal-capability/capability-key); exec bun run src/worker/index.ts"]
     restart: unless-stopped
     environment:
@@ -379,7 +379,7 @@ services:
   # image no container references. This no-op service makes compose pull the fork bot image at boot (~1.6 GB
   # compressed) and its exited container pins the image so the prune keeps it.
   bot-image-keeper:
-    image: ${PTX_BOT_IMAGE:-ghcr.io/tinycloudlabs/vexa/bot:tc-5bd4c13@sha256:8aa1be48c30096a9a1cce0173497f47539ad8cd504a311a773fd1ec87c6a0baf}
+    image: ${PTX_BOT_IMAGE:-ghcr.io/tinycloudlabs/vexa/bot:tc-99b7105@sha256:1ef012ebb0fdad28b355837f03fd498159a818f5c76ab706c05e08871eaf44d9}
     entrypoint: ["/bin/true"]
     restart: "no"
     network_mode: none
@@ -437,7 +437,7 @@ services:
       BOT_JANITOR_PRUNE_IMAGES: ${BOT_JANITOR_PRUNE_IMAGES:-true}
       BOT_CONTAINER_RETENTION_DAYS: ${BOT_CONTAINER_RETENTION_DAYS:-1}
       BOT_JANITOR_INTERVAL_SECONDS: "21600"
-      BOT_IMAGE: ${PTX_BOT_IMAGE:-ghcr.io/tinycloudlabs/vexa/bot:tc-5bd4c13@sha256:8aa1be48c30096a9a1cce0173497f47539ad8cd504a311a773fd1ec87c6a0baf}
+      BOT_IMAGE: ${PTX_BOT_IMAGE:-ghcr.io/tinycloudlabs/vexa/bot:tc-99b7105@sha256:1ef012ebb0fdad28b355837f03fd498159a818f5c76ab706c05e08871eaf44d9}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     network_mode: none
@@ -447,7 +447,7 @@ services:
     image: ${VEXA_RUNTIME_IMAGE:-vexaai/v012-runtime:v012@sha256:a1f6448fbb380b9433364e8b572ec25a12aa4f274bf403f1d83a89cbf5812f2d}
     group_add: ["0"]
     environment:
-      BROWSER_IMAGE: ${PTX_BOT_IMAGE:-ghcr.io/tinycloudlabs/vexa/bot:tc-5bd4c13@sha256:8aa1be48c30096a9a1cce0173497f47539ad8cd504a311a773fd1ec87c6a0baf}
+      BROWSER_IMAGE: ${PTX_BOT_IMAGE:-ghcr.io/tinycloudlabs/vexa/bot:tc-99b7105@sha256:1ef012ebb0fdad28b355837f03fd498159a818f5c76ab706c05e08871eaf44d9}
       AGENT_IMAGE: ${VEXA_AGENT_IMAGE:-vexaai/v012-agent-api:v012@sha256:6eb37574b33aab233aabbe5907e06e106bae44a403e5df781a436da8201a928d}
       AGENT_WORKER_IMAGE: ${VEXA_AGENT_WORKER_IMAGE:-vexaai/v012-agent-worker:v012@sha256:a1120b24765ff6b1c86c5f9ddee35b5e71fdbb9543a23b918b278373ad705022}
       REDIS_URL: redis://redis:6379/0

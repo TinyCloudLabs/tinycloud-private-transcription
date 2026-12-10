@@ -19,6 +19,10 @@ export interface CaptureDiagnostics {
   started_at?: string | null;
   ended_at?: string | null;
   transcript_segment_count?: number;
+  /** Internal-only allowlisted join failure code; never serialized to clients (see clientCaptureView). */
+  join_error_code?: JoinErrorCode;
+  /** Internal-only bounded selector vocabulary bitmask (0..MAX_JOIN_LABEL_MASK); never serialized to clients. */
+  join_label_mask?: number;
   /** Vexa's transcript API does not expose PCM arrival or audio-context health. */
   audio_activity?: "not_reported";
   transitions?: { from: string | null; to: string; at: string | null; source: string; completion_reason: string | null }[];
@@ -30,6 +34,42 @@ const sources = new Set(["creation", "bot_callback", "user_stop", "scheduler_tim
 const safeEnum = (value: unknown, allowed: Set<string>): string => typeof value === "string" && allowed.has(value) ? value : "unknown";
 const reasonOf = (value: unknown): string | null => value == null ? null : safeEnum(value, reasons);
 const iso = (value: unknown): string | null => typeof value === "string" && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : null;
+
+/** Allowlisted join failure codes. Free-form provider text never passes. */
+export type JoinErrorCode = "selector_not_found" | "join_refused" | "join_exception";
+/** 30-bit ceiling of the selector label vocabulary bitmask. */
+export const MAX_JOIN_LABEL_MASK = 0x3fffffff;
+
+/** Type guard: true only for a bounded join label mask. */
+export function isJoinLabelMask(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= MAX_JOIN_LABEL_MASK;
+}
+
+/**
+ * Reads only static tokens from a failed join's provider reason; the surrounding text is private
+ * provider output and is never copied.
+ */
+export function joinDiagnosticsOf(
+  vexa: VexaTranscriptionResponse,
+  failureStage: string | null,
+  completionReason: string | null,
+): Pick<CaptureDiagnostics, "join_error_code" | "join_label_mask"> {
+  if (vexa.status !== "failed") return {};
+  const reason = vexa.data?.last_error?.reason;
+  const evidence = vexa.data?.join_evidence;
+  const detail = evidence && typeof evidence === "object" && "detail" in evidence ? (evidence as { detail?: unknown }).detail : undefined;
+  const rawReason = typeof reason === "string" ? reason : typeof detail === "string" ? detail : "";
+  const explicit = /\bcode=(selector_not_found|join_refused|join_exception)\b/.exec(rawReason)?.[1] as JoinErrorCode | undefined;
+  const code: JoinErrorCode | undefined = explicit
+    ?? (/^google_(?:meet_)?join_refused:/.test(rawReason) ? "join_refused"
+      : failureStage === "joining" && completionReason === "join_failure" ? "join_exception" : undefined);
+  if (!code) return {};
+  if (code !== "selector_not_found") return { join_error_code: code };
+  // The trailing guard rejects decimals such as `8.5` instead of reading them as `8`.
+  const match = /\blabel_mask=([0-9]{1,10})(?![\w.])/.exec(rawReason);
+  const mask = match ? Number(match[1]) : undefined;
+  return { join_error_code: code, ...(isJoinLabelMask(mask) ? { join_label_mask: mask } : {}) };
+}
 
 /** Vexa's `escalation_reason` codes (ESCALATION_REASON_CODES in the bot contract). Free-form provider text never passes. */
 export type EscalationReason =
@@ -80,13 +120,16 @@ export function captureObservation(vexa: VexaTranscriptionResponse, now = new Da
   // Read the producer's discriminator only; the text after it is private provider output.
   const rawReason = vexa.data?.last_error?.reason;
   const failure = typeof rawReason === "string" ? /^(browser_crashed|browser_closed):/.exec(rawReason)?.[1] : undefined;
+  const completionReason = reasonOf(completionReasonOf(vexa));
+  const failureStage = vexa.data?.failure_stage == null ? null : safeEnum(vexa.data.failure_stage, statuses);
   return {
     // This diagnostic is serialized to API/webhook consumers. Provider ids are not trusted
     // opaque text: retain only the bounded numeric shape used by the documented Vexa contract.
     ...(typeof vexa.id === "number" && Number.isSafeInteger(vexa.id) && vexa.id > 0 && vexa.id <= 2_147_483_647 ? { provider_meeting_id: vexa.id } : {}),
     provider_status: safeEnum(vexa.status, statuses),
-    completion_reason: reasonOf(completionReasonOf(vexa)),
-    failure_stage: vexa.data?.failure_stage == null ? null : safeEnum(vexa.data.failure_stage, statuses),
+    completion_reason: completionReason,
+    failure_stage: failureStage,
+    ...joinDiagnosticsOf(vexa, failureStage, completionReason),
     ...(failure && vexa.status === "failed" ? { failure_reason: failure as "browser_crashed" | "browser_closed" } : {}),
     ...(escalationReason ? { escalation_reason: escalationReason } : {}),
     exit_code: typeof code === "number" && Number.isSafeInteger(code) ? code : null,
@@ -105,13 +148,24 @@ export function captureObservation(vexa: VexaTranscriptionResponse, now = new Da
   };
 }
 
-/** Diagnostics a client may see. With needs_help disabled, raw needs_help is folded to awaiting_admission and escalation_reason is withheld; stored diagnostics stay raw. */
+/**
+ * Diagnostics a client may see. Internal join diagnostics are always withheld. With needs_help
+ * disabled, raw needs_help is folded to awaiting_admission and escalation_reason is withheld;
+ * stored diagnostics stay raw.
+ */
 export function clientCaptureView(diag: CaptureDiagnostics, needsHelpEnabled: boolean): CaptureDiagnostics {
-  if (needsHelpEnabled) return diag;
+  if (needsHelpEnabled) {
+    const view: CaptureDiagnostics = { ...diag };
+    delete view.join_error_code;
+    delete view.join_label_mask;
+    return view;
+  }
   const foldRaw = <T extends string | null | undefined>(value: T): T | "awaiting_admission" =>
     value === "needs_help" || value === "needs_human_help" ? "awaiting_admission" : value;
   const view: CaptureDiagnostics = { ...diag, provider_status: foldRaw(diag.provider_status), failure_stage: foldRaw(diag.failure_stage) };
   delete view.escalation_reason;
+  delete view.join_error_code;
+  delete view.join_label_mask;
   if (diag.transitions) view.transitions = diag.transitions.map((t) => ({ ...t, from: foldRaw(t.from), to: foldRaw(t.to) }));
   return view;
 }

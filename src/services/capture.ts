@@ -29,7 +29,7 @@ export async function observeCapture(ctx: AppContext, meeting: MeetingRow, vexa:
   if (previous?.provider_status === "completed" || previous?.provider_status === "failed") {
     if (next.provider_status !== "completed" && next.provider_status !== "failed") return meeting;
     if (next.completion_reason === "unknown" && previous.completion_reason) delete next.completion_reason;
-    for (const key of ["completion_reason", "failure_stage", "exit_code", "started_at", "ended_at"] as const) {
+    for (const key of ["completion_reason", "failure_stage", "exit_code", "started_at", "ended_at", "join_error_code", "join_label_mask"] as const) {
       if (next[key] == null) delete next[key];
     }
     if (!next.transitions?.length) delete next.transitions;
@@ -38,7 +38,9 @@ export async function observeCapture(ctx: AppContext, meeting: MeetingRow, vexa:
     || (next.failure_reason != null && previous?.failure_reason !== next.failure_reason)
     || (next.completion_reason != null && previous?.completion_reason !== next.completion_reason)
     || (next.exit_code != null && previous?.exit_code !== next.exit_code)
-    || (next.escalation_reason != null && previous?.escalation_reason !== next.escalation_reason);
+    || (next.escalation_reason != null && previous?.escalation_reason !== next.escalation_reason)
+    || (next.join_error_code != null && previous?.join_error_code !== next.join_error_code)
+    || (next.join_label_mask != null && previous?.join_label_mask !== next.join_label_mask);
   const heartbeatDue = !previous?.observed_at || Date.now() - Date.parse(previous.observed_at) >= 60_000;
   if (!changed && !heartbeatDue) return meeting;
   const updated = await recordCapture(ctx, meeting, next);

@@ -83,8 +83,8 @@ describe("infra/dstack/app-compose.yaml", () => {
 
   test("pins every deploy and runtime-pulled image to an approved immutable digest", () => {
     const expected = {
-      api: "ghcr.io/tinycloudlabs/tinycloud-private-transcription/api:f2fd057027c80da257455064cd7d73f5cdad590c@sha256:e73d927d3cd5969c1ba52dee836243eb62db7537fc69f6e836476cc4a9ccdc2c",
-      worker: "ghcr.io/tinycloudlabs/tinycloud-private-transcription/api:f2fd057027c80da257455064cd7d73f5cdad590c@sha256:e73d927d3cd5969c1ba52dee836243eb62db7537fc69f6e836476cc4a9ccdc2c",
+      api: "ghcr.io/tinycloudlabs/tinycloud-private-transcription/api:7b62e629c2c7120975e30cf99912c5b0d8cb20b0@sha256:e792f48b244917024afd15c329f83b5caa2e1a63fc6f9aa79acd27cbe3b8561a",
+      worker: "ghcr.io/tinycloudlabs/tinycloud-private-transcription/api:7b62e629c2c7120975e30cf99912c5b0d8cb20b0@sha256:e792f48b244917024afd15c329f83b5caa2e1a63fc6f9aa79acd27cbe3b8561a",
       "signal-capture": "ghcr.io/tinycloudlabs/tinycloud-private-transcription/signal-seat:c3cdff63e429720a79903384509337f3e67caf3d@sha256:1ebac9dc13cf868131abf9a1719b3a3a268058cae59e228bcddc75e51c57cf4f",
       "signal-control-provision": "curlimages/curl:8.10.1@sha256:d9b4541e214bcd85196d6e92e2753ac6d0ea699f0af5741f8c6cccbfcf00ef4b",
       "signal-capability-provision": "curlimages/curl:8.10.1@sha256:d9b4541e214bcd85196d6e92e2753ac6d0ea699f0af5741f8c6cccbfcf00ef4b",
@@ -95,7 +95,7 @@ describe("infra/dstack/app-compose.yaml", () => {
       minio: "ghcr.io/tinycloudlabs/mirror/minio:RELEASE.2025-09-07T16-13-09Z@sha256:25e301eb686e796ead885d0e254cc6397424df7d7a79cee48ff08b720570ced6",
       "minio-init": "ghcr.io/tinycloudlabs/mirror/minio-mc:RELEASE.2025-08-13T08-35-41Z@sha256:4545427b5ba8e7553be881a34db1706dc9b307cbd13e6c9fe9b58faba9d2f380",
       "admin-api": "vexaai/v012-admin-api:v012@sha256:4c702354384eafe3a933cd537a106b7c15067cfd368a5f6da1a6e675e7e03e04",
-      "bot-image-keeper": "ghcr.io/tinycloudlabs/vexa/bot:tc-5bd4c13@sha256:8aa1be48c30096a9a1cce0173497f47539ad8cd504a311a773fd1ec87c6a0baf",
+      "bot-image-keeper": "ghcr.io/tinycloudlabs/vexa/bot:tc-99b7105@sha256:1ef012ebb0fdad28b355837f03fd498159a818f5c76ab706c05e08871eaf44d9",
       "bot-janitor": "docker:27.5.1-cli@sha256:851f91d241214e7c6db86513b270d58776379aacc5eb9c4a87e5b47115e3065c",
       runtime: "vexaai/v012-runtime:v012@sha256:a1f6448fbb380b9433364e8b572ec25a12aa4f274bf403f1d83a89cbf5812f2d",
       whisper: "fedirz/faster-whisper-server:latest-cpu@sha256:760e5e43d427dc6cfbbc4731934b908b7de9c7e6d5309c6a1f0c8c923a5b6030",
@@ -111,7 +111,7 @@ describe("infra/dstack/app-compose.yaml", () => {
 
     const runtime = serviceEnv("runtime");
     expect(runtime).toContain(
-      "BROWSER_IMAGE: ${PTX_BOT_IMAGE:-ghcr.io/tinycloudlabs/vexa/bot:tc-5bd4c13@sha256:8aa1be48c30096a9a1cce0173497f47539ad8cd504a311a773fd1ec87c6a0baf}",
+      "BROWSER_IMAGE: ${PTX_BOT_IMAGE:-ghcr.io/tinycloudlabs/vexa/bot:tc-99b7105@sha256:1ef012ebb0fdad28b355837f03fd498159a818f5c76ab706c05e08871eaf44d9}",
     );
     expect(runtime).toContain(
       "AGENT_IMAGE: ${VEXA_AGENT_IMAGE:-vexaai/v012-agent-api:v012@sha256:6eb37574b33aab233aabbe5907e06e106bae44a403e5df781a436da8201a928d}",
