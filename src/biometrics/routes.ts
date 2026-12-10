@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { Hono, type Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import type { AuthEnv } from "../api/auth.ts";
@@ -7,7 +8,19 @@ import { BIOMETRIC_SAMPLE_RATE, decodeClip, parseClipInput, voicedSpeech, zeroAl
 import { biometricsConfigFromEnv, type BiometricsConfig } from "./config.ts";
 import { verifierFromConfig, type BiometricDelegationVerifier } from "./delegations.ts";
 import { extractorFromConfig, type VoiceprintExtractor } from "./extractor.ts";
-import { CALIBRATION_VERSION, decide, encodeEmbedding, l2Normalize, openPlainTemplate, VOICEPRINT_SCHEMA, type TemplateOpener, type Voiceprint } from "./voiceprint.ts";
+import { deriveMatchTokenSecret, MAX_MATCH_TOKEN_TTL_SECS, mintMatchToken } from "./match-token.ts";
+import {
+  CALIBRATION_VERSION,
+  createSealedTemplateOpener,
+  decide,
+  encodeEmbedding,
+  l2Normalize,
+  openPlainTemplate,
+  sealVoiceprint,
+  VOICEPRINT_SCHEMA,
+  type TemplateOpener,
+  type Voiceprint,
+} from "./voiceprint.ts";
 
 /**
  * Zero-retention voiceprint endpoints (Details: TC-4611):
@@ -23,17 +36,25 @@ export interface BiometricsDeps {
   extractor: VoiceprintExtractor;
   verifier: BiometricDelegationVerifier;
   openTemplate: TemplateOpener;
+  /** Secret used to mint and verify short-lived browser `tcbm_*` match tokens. */
+  matchTokenSecret?: Uint8Array;
   log: Logger;
 }
 
 export function biometricsFromEnv(log: Logger): BiometricsDeps {
   const config = biometricsConfigFromEnv();
+  const openTemplate = config.sealKey
+    ? createSealedTemplateOpener(config.sealKey, { allowPlain: !config.requireSealed })
+    : openPlainTemplate;
+  const matchTokenSecret = config.matchTokenSecret
+    ?? (config.sealKey ? deriveMatchTokenSecret(config.sealKey) : new Uint8Array(randomBytes(32)));
   return {
     config,
     // A disabled deployment never constructs the model.
     extractor: config.enabled ? extractorFromConfig(config) : disabledExtractor,
     verifier: verifierFromConfig(config),
-    openTemplate: openPlainTemplate,
+    openTemplate,
+    matchTokenSecret,
     log,
   };
 }
@@ -139,13 +160,20 @@ export function biometricsRoutes(deps: BiometricsDeps, correlationOf: (c: Contex
       if (speech.seconds < min || speech.seconds > max) {
         throw new BatchError("biometrics_speech_out_of_range", `Enrollment audio must contain ${min} to ${max} seconds of active speech`);
       }
-      const embedding = await extractor.extract(speech.voiced, BIOMETRIC_SAMPLE_RATE);
-      scrub.push(embedding);
-      if (embedding.length !== extractor.dim || !embedding.every(Number.isFinite)) throw new Error("extractor output invalid");
-      l2Normalize(embedding);
-      const voiceprint: Voiceprint = {
-        schema: VOICEPRINT_SCHEMA,
-        embedding_fp32_b64: encodeEmbedding(embedding),
+      // Pool enrollment over the same window length as matching so templates and probes share one distribution.
+      const pooled = new Float32Array(extractor.dim);
+      scrub.push(pooled);
+      for (const window of poolWindows(speech.voiced, config.scoring.poolWindowSecs)) {
+        const embedding = await extractor.extract(window, BIOMETRIC_SAMPLE_RATE);
+        scrub.push(embedding);
+        if (embedding.length !== extractor.dim || !embedding.every(Number.isFinite)) throw new Error("extractor output invalid");
+        l2Normalize(embedding);
+        for (let i = 0; i < pooled.length; i++) pooled[i] = pooled[i]! + embedding[i]!;
+        embedding.fill(0);
+      }
+      speech.voiced.fill(0);
+      l2Normalize(pooled);
+      const meta = {
         dim: extractor.dim,
         model_id: extractor.modelId,
         model_version: extractor.modelVersion,
@@ -153,6 +181,12 @@ export function biometricsRoutes(deps: BiometricsDeps, correlationOf: (c: Contex
         enrolled_speech_secs: speech.seconds,
         calibration_version: CALIBRATION_VERSION,
         consent_record_id: consentRecordId,
+      };
+      const voiceprint: Voiceprint = {
+        schema: VOICEPRINT_SCHEMA,
+        embedding_fp32_b64: encodeEmbedding(pooled),
+        ...meta,
+        ...(config.sealKey ? { sealed_voiceprint: sealVoiceprint(pooled, meta, config.sealKey) } : {}),
       };
       log.info("batch biometrics extract", { stage: LOG_STAGE, correlationId: correlationOf(c) });
       return c.json(voiceprint);
@@ -273,6 +307,30 @@ export function biometricsRoutes(deps: BiometricsDeps, correlationOf: (c: Contex
     } finally {
       zeroAll(scrub);
     }
+  });
+
+  r.post("/voiceprint/match-token", bodyLimit({ maxSize: 4 * 1024, onError: () => { throw new BatchError("invalid_request", "Request body is too large"); } }), async (c) => {
+    const secret = deps.matchTokenSecret;
+    if (!secret) throw new BatchError("internal_error", "Match token signing is not configured");
+    let ttlSeconds: number | undefined;
+    const rawText = await c.req.text();
+    if (rawText.trim() !== "") {
+      let body: unknown;
+      try { body = JSON.parse(rawText); } catch { throw new BatchError("invalid_request", "Request body must be valid JSON"); }
+      if (!body || typeof body !== "object" || Array.isArray(body)) throw new BatchError("invalid_request", "Request body must be a JSON object");
+      const rawTtl = (body as Body).ttl_seconds;
+      if (rawTtl !== undefined) {
+        if (typeof rawTtl !== "number" || !Number.isSafeInteger(rawTtl) || rawTtl < 1 || rawTtl > MAX_MATCH_TOKEN_TTL_SECS) {
+          throw new BatchError("invalid_request", `ttl_seconds must be an integer from 1 to ${MAX_MATCH_TOKEN_TTL_SECS}`);
+        }
+        ttlSeconds = rawTtl;
+      }
+    }
+    const projectId = c.get("project")?.id ?? "unknown";
+    const minted = mintMatchToken({ projectId, secret, ttlSeconds });
+    c.header("Cache-Control", "no-store");
+    log.info("batch biometrics match token minted", { stage: LOG_STAGE, correlationId: correlationOf(c), ttl_seconds: minted.ttlSeconds });
+    return c.json({ token: minted.token, expires_at: minted.expiresAt, ttl_seconds: minted.ttlSeconds }, 201);
   });
 
   return r;

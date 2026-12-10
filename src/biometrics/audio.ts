@@ -131,3 +131,36 @@ export function voicedSpeech(samples: Int16Array): Speech {
   energies.fill(0);
   return { seconds: Math.round(voicedFrames * VAD.frameMs) / 1000, voiced };
 }
+
+/**
+ * Normalizes quiet speech (e.g. low-gain laptop microphones at -50..-60 dBFS) into a consistent amplitude band
+ * before neural mel-filterbank extraction, while capping gain so peaks never exceed 0.9 and leaving silence intact.
+ * Returns a newly allocated Float32Array that the caller owns and must zero in `finally`.
+ */
+export function normalizeSpeechGain(samples: Float32Array, targetRms = 0.06): Float32Array {
+  const out = new Float32Array(samples.length);
+  if (samples.length === 0) return out;
+  let sumSq = 0;
+  let peak = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const v = samples[i]!;
+    sumSq += v * v;
+    const abs = Math.abs(v);
+    if (abs > peak) peak = abs;
+  }
+  const rms = Math.sqrt(sumSq / samples.length);
+  if (rms < 1e-5 || peak < 1e-6) {
+    out.set(samples);
+    return out;
+  }
+  const gain = Math.min(targetRms / rms, 0.9 / peak);
+  if (gain <= 1.5 && peak >= 0.15) {
+    out.set(samples);
+    return out;
+  }
+  for (let i = 0; i < samples.length; i++) {
+    const scaled = samples[i]! * gain;
+    out[i] = scaled > 1 ? 1 : scaled < -1 ? -1 : scaled;
+  }
+  return out;
+}
