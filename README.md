@@ -398,8 +398,10 @@ re-serialises the layers, so its manifest digests differ from Quay's; the image 
 IDs `sha256:69b2ec20…` for the server and `sha256:c2ad7742…` for the client) and the layer diff_ids are
 unchanged. The MinIO command, `/data` volume, health check, credentials, and initialization flow are unchanged.
 
-The CVM must be able to pull these images. dstack's pre-launch script runs `docker image prune -af` on every
-boot and `docker compose pull` before `up`, so a pre-pulled image does not survive an update — the registry
+The CVM must be able to pull these images. Every deploy sends Phala's official pre-launch script
+([`infra/phala-prelaunch.sh`](infra/phala-prelaunch.sh), a byte-for-byte copy whose sha256 is pinned in
+[`infra/phala-os.env`](infra/phala-os.env)); it runs `docker image prune -af` on every boot and
+`docker compose pull` before `up`, so a pre-pulled image does not survive an update — the registry
 itself has to be reachable. Two options for the private-transcription image:
 
 1. **Public package (preferred, current setup).** A GHCR package created by a workflow inherits the repository's
@@ -445,7 +447,7 @@ its existing `POST /v1/meetings` proxy accepts Signal URLs once production enabl
 ```bash
 phala status                                                    # confirm the intended workspace
 sudo docker compose -f infra/dstack/app-compose.yaml --env-file infra/dstack/.env config -q   # compose sanity
-phala deploy -n ptx-dev -c infra/dstack/app-compose.yaml -e infra/dstack/.env -t tdx.large --disk-size 40G --no-public-logs --no-public-sysinfo --no-dev-os --image dstack-0.5.15 --wait
+phala deploy -n ptx-dev -c infra/dstack/app-compose.yaml -e infra/dstack/.env -t tdx.large --disk-size 40G --pre-launch-script infra/phala-prelaunch.sh --no-public-logs --no-public-sysinfo --no-dev-os --image dstack-0.6.6 --wait
 phala cvms get ptx-dev --json | jq '{status, app_id, gateway, os}'
 # update in place (new image tag / env / compose); refuses unless the CVM is on the production OS image:
 npm ci --ignore-scripts --no-audit --no-fund --prefix .github/scripts   # pinned phala CLI + SDK, once
@@ -454,10 +456,15 @@ PHALA_CLOUD_API_KEY=... infra/dstack/deploy-ptx-dev.sh infra/dstack/.env
 PHALA_CLOUD_API_KEY=... infra/dstack/deploy-ptx-dev.sh --keep-sealed-env
 ```
 
-`deploy-ptx-dev.sh` checks before and after the deploy that `ptx-dev` reports `.os.is_dev == false` on
-`dstack-0.5.15` (hash pinned in the script); the Phala KMS only releases the app keys to that image. It never
-changes the OS (`--image` is ignored for an existing CVM); set it by hand with
-`phala api -X PATCH /cvms/<id>/os-image -F os_image_name=dstack-0.5.15`. After the deploy it syncs the CVM's
+`deploy-ptx-dev.sh` checks before and after the deploy that `ptx-dev` reports `.os.is_dev == false` on the
+production OS image pinned in [`infra/phala-os.env`](infra/phala-os.env) (`dstack-0.6.6` and its hash), and
+sends the pinned pre-launch script with every deploy. `--image` is ignored for an existing CVM, so the OS moves
+in a separate step: when the CVM still runs the previous pin (`PHALA_OS_SWITCH_FROM`), the script deploys first
+(installing the new pre-launch script on the old OS), syncs `allowed_envs`, then calls
+`infra/phala-os.sh switch`, which asks Phala to move the CVM to the pin and waits (up to 20 min) until it runs
+there. The CVM restarts during the move, which drops live meeting bots: run that deploy outside meeting hours.
+Phala images only move forward; there is no move back. Any other OS fails the check before anything changes.
+After the deploy it syncs the CVM's
 `allowed_envs` with the env file, since dstack drops sealed variables that are not on that list. With
 `--keep-sealed-env` it sends the compose file alone: the update carries no env, so the sealed variables and
 `allowed_envs` stay as they are and the sync is skipped.

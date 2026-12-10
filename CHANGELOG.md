@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Main
+- TC-962: ptx-batch and ptx-dev run on dstack `0.6.6`. Both deploys read the OS pin from `infra/phala-os.env` (image name and hash) and send Phala's official pre-launch script, `infra/phala-prelaunch.sh` (byte-for-byte copy, sha256 checked before any change), with every deploy. A CVM on the previous pin (`dstack-0.5.15`) is accepted once: the deploy installs the new script first, then `infra/phala-os.sh switch` moves the CVM to `0.6.6` and waits until it runs there; any other OS fails before anything changes. ptx-batch now checks its OS too (it had no pin). The CVM restarts during the move, so run ptx-dev's outside meeting hours. `PHALA_OS_SWITCH_FROM` is removed once both CVMs run `0.6.6`.
 - `infra/dstack/deploy-ptx-dev.sh` checks for the OS ptx-dev runs, `dstack-0.5.15` (hash `4597735f…`), and takes `--keep-sealed-env` for a compose-only update: the update carries no env, so the CVM keeps its sealed variables and `allowed_envs`, and no env file is needed. Details: TC-3782
 - ptx-dev accepts Zoom meetings: `ENABLED_PLATFORMS` is `jitsi,google_meet,signal,zoom`, so `POST /v1/meetings` with a zoom.us link queues a notetaker instead of answering 400 `unsupported_platform`. The bot joins through the Zoom web client. Details: TC-3782
 - ptx-dev's bot janitor removes old bot images by default (`BOT_JANITOR_PRUNE_IMAGES` defaults to `true`; `false` turns it off). It removes only bot images that are older than the pinned bot image and that no container uses. The pinned image and newer ones are kept. Details: TC-2181

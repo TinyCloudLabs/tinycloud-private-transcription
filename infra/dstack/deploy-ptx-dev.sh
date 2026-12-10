@@ -16,12 +16,14 @@
 # scripts/migration-gate.ts), unless DESTRUCTIVE_MIGRATION_ACK names exactly those migrations, comma-separated. That
 # ack needs its own GO: ptx-dev holds user recordings and transcripts. The live commit must be in this checkout.
 #
-# Fails closed, before any change, unless the CVM runs the pinned production OS image. The same check runs
-# again, against the resolved CVM id, right after `phala deploy` and after the allowed_envs sync (even if
-# either failed); any failure exits non-zero. The Phala KMS only releases the app keys to that image. This
-# script never changes the OS: `phala deploy --image/--no-dev-os` is ignored for an existing CVM. To set it
-# by hand:
-#   phala api -X PATCH /cvms/<id>/os-image -F os_image_name=dstack-0.5.15
+# The OS image and the start-up script come from infra/phala-os.env (TC-962). Fails closed, before any change,
+# unless infra/phala-prelaunch.sh is the pinned copy and the CVM runs the pinned production OS image, or exactly the
+# previous pin (PHALA_OS_SWITCH_FROM). The same check runs again, against the resolved CVM id, right after
+# `phala deploy` and after the allowed_envs sync (even if either failed); any failure exits non-zero. Every deploy
+# sends the start-up script (--pre-launch-script). `phala deploy --image/--no-dev-os` is ignored for an existing
+# CVM, so a CVM still on the previous pin is moved afterwards, once the new start-up script is in place:
+# infra/phala-os.sh switch (PATCH /cvms/<id>/os-image; the CVM restarts, up to ~20 min), then a last check
+# requires the pinned image. Run that during no meeting: the restart drops live meeting bots.
 #
 # phala 1.1.22's update request (`deploy --cvm-id`) already sends allowed_envs set to the env-file keys, so
 # the allowed_envs sync that follows (the one deploy-batch.yml runs) is normally a no-op. It stays as a check:
@@ -29,10 +31,10 @@
 set -euo pipefail
 
 CVM_NAME=ptx-dev
-PHALA_OS_IMAGE=dstack-0.5.15
-PHALA_OS_IMAGE_HASH=4597735f1a38ad8ec9f781356b88737fc052062deb7c9aaa4be89bf1b35643ca
 
 cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
+# shellcheck source=infra/phala-os.env
+. infra/phala-os.env
 COMPOSE=infra/dstack/app-compose.yaml
 if [ "${1:-}" = --keep-sealed-env ]; then
   KEEP_SEALED_ENV=true
@@ -48,22 +50,31 @@ fail() { echo "deploy-ptx-dev: $*" >&2; exit 1; }
 [ "$KEEP_SEALED_ENV" = true ] || [ -f "$ENV_FILE" ] || fail "env file $ENV_FILE not found"
 [ -x "$PHALA" ] || fail "phala CLI not found at $PHALA; run: npm ci --ignore-scripts --no-audit --no-fund --prefix .github/scripts"
 
-# require_production_os <name or id> <when>: sets CVM_ID from the checked CVM.
+# require_production_os <name or id> <when> [pinned]: sets CVM_ID from the checked CVM, and OS_STATE on the first
+# call (`pinned`, or `switch` when it runs exactly PHALA_OS_SWITCH_FROM). Later calls require the same state, or
+# `pinned` when the third argument says so.
 require_production_os() {
-  local cvm os id
+  local cvm state id
   cvm="$("$PHALA" cvms get "$1" --json)" || fail "could not read CVM $1 $2"
-  os="$(jq -c '.os' <<<"$cvm")"
-  jq -e --arg name "$PHALA_OS_IMAGE" --arg hash "$PHALA_OS_IMAGE_HASH" \
-    '.is_dev == false and .name == $name and .os_image_hash == $hash' <<<"$os" >/dev/null \
-    || fail "$1 is not on the production OS image $PHALA_OS_IMAGE ($PHALA_OS_IMAGE_HASH) $2. Found: $os"
+  state="$(infra/phala-os.sh check "$2" <<<"$cvm")" || fail "$1 is not on an expected OS image $2"
+  if [ -n "${3:-}" ]; then
+    [ "$state" = "$3" ] || fail "$1 is not on $PHALA_OS_IMAGE $2 (state $state)"
+  elif [ -z "${OS_STATE:-}" ]; then
+    OS_STATE="$state"
+  else
+    [ "$state" = "$OS_STATE" ] || fail "$1 changed OS state from $OS_STATE to $state $2"
+  fi
   id="$(jq -r '.id // empty' <<<"$cvm")"
   [ -n "$id" ] || fail "could not resolve the id of $1 $2"
   [ -z "${CVM_ID:-}" ] || [ "$id" = "$CVM_ID" ] || fail "$1 resolved to $id, expected $CVM_ID $2"
   CVM_ID="$id"
 }
 
+infra/phala-os.sh prelaunch || fail "the start-up script is not the pinned copy; nothing was changed"
 CVM_ID=
+OS_STATE=
 require_production_os "$CVM_NAME" "before deploy"
+[ "$OS_STATE" = pinned ] || echo "deploy-ptx-dev: $CVM_NAME runs $PHALA_OS_SWITCH_FROM; it moves to $PHALA_OS_IMAGE after this deploy"
 docker compose -f "$COMPOSE" --env-file "$ENV_FILE" config --quiet
 
 IMAGE_REPO=ghcr.io/tinycloudlabs/tinycloud-private-transcription/api
@@ -77,7 +88,7 @@ env -u PHALA_CLOUD_API_KEY bun scripts/migration-gate.ts deploy "$live" "$pinned
 env_args=(-e "$ENV_FILE")
 [ "$KEEP_SEALED_ENV" = false ] || env_args=()
 rc=0
-"$PHALA" deploy --cvm-id "$CVM_ID" -c "$COMPOSE" "${env_args[@]}" \
+"$PHALA" deploy --cvm-id "$CVM_ID" -c "$COMPOSE" "${env_args[@]}" --pre-launch-script "$PHALA_PRELAUNCH" \
   --no-public-logs --no-public-sysinfo --no-dev-os --image "$PHALA_OS_IMAGE" --wait || rc=$?
 require_production_os "$CVM_ID" "after phala deploy"
 [ "$rc" -eq 0 ] || fail "phala deploy exited $rc"
@@ -87,5 +98,11 @@ if [ "$KEEP_SEALED_ENV" = false ]; then
   require_production_os "$CVM_ID" "after the allowed_envs sync"
   [ "$rc" -eq 0 ] || fail "allowed_envs sync exited $rc"
 fi
+
+# Only now, with the new start-up script installed, move a CVM still on the previous pin (TC-962).
+if [ "$OS_STATE" = switch ]; then
+  PHALA="$PHALA" infra/phala-os.sh switch "$CVM_ID" || fail "the OS switch did not finish; check $CVM_NAME"
+fi
+require_production_os "$CVM_ID" "after the OS step" pinned
 
 echo "deploy-ptx-dev: $CVM_NAME ($CVM_ID) updated on $PHALA_OS_IMAGE$([ "$KEEP_SEALED_ENV" = false ] || echo ", sealed env kept")"

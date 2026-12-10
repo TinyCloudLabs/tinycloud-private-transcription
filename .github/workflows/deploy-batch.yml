@@ -13,11 +13,13 @@ name: Deploy ptx-batch
 # scripts disabled before any secret is in scope; credential-bearing steps run only those installed binaries.
 # PTX_BATCH_ADMIN_KEY must hash to an admin:* entry of PTX_BOOTSTRAP_KEYS before anything is deployed.
 #
-# Create order: deploy (a fresh install starts with admission closed) → health gate → admission gate (reports
-# closed) → open admission.
-# Update order: destructive-migration gate → drain admission → wait until no queued or processing job remains
-# (jobs still awaiting an upload are not waited for) → deploy → sync
-# allowed_envs → health gate → admission gate (reports drain) → reopen admission. A failure after the drain leaves
+# Create order: deploy on the pinned OS (a fresh install starts with admission closed) → OS check → health gate →
+# admission gate (reports closed) → open admission.
+# Update order: OS check → destructive-migration gate → drain admission → wait until no queued or processing job
+# remains (jobs still awaiting an upload are not waited for) → deploy → sync allowed_envs → move the CVM to the pinned
+# OS if it still runs the previous pin → health gate → admission gate (reports drain) → reopen admission.
+# OS image and start-up script (TC-962): infra/phala-os.env. Every deploy sends infra/phala-prelaunch.sh; the OS
+# move runs only after that, so the CVM never boots the new OS with an old start-up script. A failure after the drain leaves
 # admission in `drain` on purpose (see the runbook); a failed create leaves it closed.
 # Reopen-only order: resolve the existing CVM → running/gateway URL → health → admission gate (drain, no queued or
 # processing jobs) → open admission. No deploy, sealed-env write, allowed_envs sync or drain request.
@@ -123,6 +125,7 @@ jobs:
             [ -n "$PTX_BATCH_CVM_ID" ] || fail "reopen_only requires an existing PTX_BATCH_CVM_ID"
             exit 0
           fi
+          infra/phala-os.sh prelaunch || fail "infra/phala-prelaunch.sh is not the pinned copy (infra/phala-os.env)"
           [[ "$DRAIN_TIMEOUT_MINUTES" =~ ^[0-9]+$ ]] && [ "$DRAIN_TIMEOUT_MINUTES" -ge 1 ] && [ "$DRAIN_TIMEOUT_MINUTES" -le 300 ] \
             || fail "drain_timeout_minutes must be an integer from 1 to 300"
           for name in PHALA_CLOUD_API_KEY BATCH_POSTGRES_PASSWORD BATCH_TINFOIL_API_KEY PTX_BOOTSTRAP_KEYS PTX_BATCH_ADMIN_KEY BETTERSTACK_SOURCE_TOKEN; do
@@ -213,6 +216,20 @@ jobs:
             echo "MODE=create" >> "$GITHUB_ENV"
           fi
 
+      # TC-962: before the drain, the CVM must run the pinned OS, or exactly the previous pin (moved after the deploy).
+      - name: Check the CVM OS image
+        if: ${{ env.MODE == 'update' && !inputs.reopen_only }}
+        env:
+          PHALA_CLOUD_API_KEY: ${{ secrets.PHALA_CLOUD_API_KEY }}
+        run: |
+          set -euo pipefail
+          state="$("$PHALA" cvms get "$CVM_ID" --json | infra/phala-os.sh check "before deploy")"
+          echo "OS_STATE=$state" >> "$GITHUB_ENV"
+          . infra/phala-os.env
+          if [ "$state" = switch ]; then
+            echo "::notice title=OS switch::$CVM_NAME runs $PHALA_OS_SWITCH_FROM; this run moves it to $PHALA_OS_IMAGE after the deploy (it restarts)"
+          fi
+
       # TC-3490: ptx-batch keeps no backup (it recovers from its sealed config; runbook "Recovering from a lost
       # database"), so a migration that destroys data is stopped here, before the drain, unless acknowledged.
       - name: Gate destructive migrations (live image to pinned image)
@@ -273,12 +290,15 @@ jobs:
           PHALA_CLOUD_API_KEY: ${{ secrets.PHALA_CLOUD_API_KEY }}
         run: |
           set -euo pipefail
+          . infra/phala-os.env
           echo "Deploying $IMAGE ($MODE)"
           if [ "$MODE" = "update" ]; then
-            "$PHALA" deploy --cvm-id "$CVM_ID" -c "$COMPOSE" -e "$ENV_FILE" --no-public-logs --no-public-sysinfo --wait
+            "$PHALA" deploy --cvm-id "$CVM_ID" -c "$COMPOSE" -e "$ENV_FILE" --pre-launch-script "$PHALA_PRELAUNCH" \
+              --no-public-logs --no-public-sysinfo --wait
           else
             "$PHALA" deploy -n "$CVM_NAME" -c "$COMPOSE" -e "$ENV_FILE" -t "$INSTANCE_TYPE" --disk-size "$DISK_SIZE" \
-              --no-dev-os --no-public-logs --no-public-sysinfo --wait
+              --pre-launch-script "$PHALA_PRELAUNCH" --no-dev-os --image "$PHALA_OS_IMAGE" \
+              --no-public-logs --no-public-sysinfo --wait
             RAW="$("$PHALA" cvms get "$CVM_NAME" --json)"
             CVM_ID="$(echo "$RAW" | jq -r '.id')"
             echo "CVM_ID=$CVM_ID" >> "$GITHUB_ENV"
@@ -294,6 +314,20 @@ jobs:
           set -euo pipefail
           # Resolves @phala/cloud from .github/scripts/node_modules (installed above from the lockfile).
           PHALA_CVM_ID="$CVM_ID" node .github/scripts/phala-sync-allowed-envs.mjs
+
+      # TC-962: only now, with the new start-up script installed, move a CVM still on the previous pin. Admission is
+      # still drained (update) or closed (create) here. Any run that deploys ends on the pinned OS or fails.
+      - name: Require the pinned OS (move the CVM if it runs the previous pin)
+        if: ${{ !inputs.reopen_only }}
+        env:
+          PHALA_CLOUD_API_KEY: ${{ secrets.PHALA_CLOUD_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ "${OS_STATE:-}" = switch ]; then
+            infra/phala-os.sh switch "$CVM_ID"
+          fi
+          state="$("$PHALA" cvms get "$CVM_ID" --json | infra/phala-os.sh check "after deploy")"
+          [ "$state" = pinned ] || { echo "::error title=OS image::$CVM_NAME is not on the pinned OS after the deploy"; exit 1; }
 
       - name: Wait for running and resolve the gateway URL
         env:
