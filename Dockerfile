@@ -38,10 +38,13 @@ WORKDIR /build
 COPY --from=sherpa-onnx /build/sherpa-onnx/include ./include
 COPY --from=sherpa-onnx /build/sherpa-onnx/lib ./lib
 COPY src/uploads/diarize-window.c ./
-RUN gcc -O2 -Wall -Wextra -Werror -o diarize-window diarize-window.c -I include -L lib -lsherpa-onnx-c-api -lm
+COPY src/biometrics/embed-voiceprint.c ./
+RUN gcc -O2 -Wall -Wextra -Werror -o diarize-window diarize-window.c -I include -L lib -lsherpa-onnx-c-api -lm && \
+    gcc -O2 -Wall -Wextra -Werror -o embed-voiceprint embed-voiceprint.c -I include -L lib -lsherpa-onnx-c-api -lm
 
 FROM sherpa-onnx AS diarization
 COPY --from=diarize-window /build/diarize-window /opt/sherpa-onnx/bin/diarize-window
+COPY --from=diarize-window /build/embed-voiceprint /opt/sherpa-onnx/bin/embed-voiceprint
 RUN set -eu; \
     mkdir -p /opt/sherpa-onnx/lib /opt/sherpa-onnx/models /opt/sherpa-onnx/licenses; \
     cp sherpa-onnx/lib/libsherpa-onnx-c-api.so sherpa-onnx/lib/libonnxruntime.so /opt/sherpa-onnx/lib/; \
@@ -49,10 +52,14 @@ RUN set -eu; \
     cp embedding.onnx /opt/sherpa-onnx/models/embedding.onnx; \
     cp sherpa-onnx-pyannote-segmentation-3-0/LICENSE /opt/sherpa-onnx/licenses/pyannote-segmentation-3.0.LICENSE; \
     cp ./*.LICENSE onnxruntime.ThirdPartyNotices.txt /opt/sherpa-onnx/licenses/; \
+    printf 'NVIDIA NeMo TitaNet-S (nemo_en_titanet_small.onnx)\nPretrained weights licensed under CC-BY-4.0 (Creative Commons Attribution 4.0 International); NeMo toolkit code under Apache-2.0.\n' \
+      > /opt/sherpa-onnx/licenses/titanet-small.NOTICE; \
     printf 'EnableCpuMemArena=0\nEnableMemPattern=0\n' > /opt/sherpa-onnx/models/onnxruntime.config; \
     printf '#!/bin/sh\nexec /opt/sherpa-onnx/glibc/ld-linux-x86-64.so.2 --library-path /opt/sherpa-onnx/glibc:/opt/sherpa-onnx/lib /opt/sherpa-onnx/bin/diarize-window "$@"\n' \
       > /opt/sherpa-onnx/diarize; \
-    chmod 755 /opt/sherpa-onnx/diarize
+    printf '#!/bin/sh\nexec /opt/sherpa-onnx/glibc/ld-linux-x86-64.so.2 --library-path /opt/sherpa-onnx/glibc:/opt/sherpa-onnx/lib /opt/sherpa-onnx/bin/embed-voiceprint "$@"\n' \
+      > /opt/sherpa-onnx/embed; \
+    chmod 755 /opt/sherpa-onnx/diarize /opt/sherpa-onnx/embed
 COPY --from=debian:bookworm-slim@sha256:3783cc01769c7b2b1b83a5c5ad96c815348e28ed7da68e2e3687004faa906251 \
   /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 /usr/lib/x86_64-linux-gnu/libc.so.6 /usr/lib/x86_64-linux-gnu/libm.so.6 \
   /usr/lib/x86_64-linux-gnu/libpthread.so.0 /usr/lib/x86_64-linux-gnu/libdl.so.2 /usr/lib/x86_64-linux-gnu/librt.so.1 \

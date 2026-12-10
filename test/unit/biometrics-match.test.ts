@@ -3,12 +3,13 @@ import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
-import { decodeClip, voicedSpeech, zeroAll } from "../../src/biometrics/audio.ts";
-import { biometricsConfigFromEnv, type BiometricsConfig } from "../../src/biometrics/config.ts";
+import { decodeClip, normalizeSpeechGain, voicedSpeech, zeroAll } from "../../src/biometrics/audio.ts";
+import { biometricsConfigFromEnv, parseKey32Env, type BiometricsConfig } from "../../src/biometrics/config.ts";
+import { mintMatchToken, verifyMatchToken } from "../../src/biometrics/match-token.ts";
 import { failClosedVerifier, httpDelegationVerifier, type BiometricDelegationVerifier, type DelegationStatus } from "../../src/biometrics/delegations.ts";
-import { extractorFromConfig, SpectralStatsExtractor, type VoiceprintExtractor } from "../../src/biometrics/extractor.ts";
+import { extractorFromConfig, SpectralStatsExtractor, TitaNetSmallExtractor, type EmbedRunner, type VoiceprintExtractor } from "../../src/biometrics/extractor.ts";
 import { biometricsFromEnv, biometricsRoutes, type BiometricsDeps } from "../../src/biometrics/routes.ts";
-import { decide, encodeEmbedding, l2Normalize, openPlainTemplate, VOICEPRINT_SCHEMA, type TemplateOpener } from "../../src/biometrics/voiceprint.ts";
+import { createSealedTemplateOpener, decide, encodeEmbedding, l2Normalize, openPlainTemplate, SEALED_VOICEPRINT_SCHEMA, sealVoiceprint, VOICEPRINT_SCHEMA, type TemplateOpener } from "../../src/biometrics/voiceprint.ts";
 import { hashApiKey } from "../../src/api/auth.ts";
 import type { Logger } from "../../src/log.ts";
 import { createBatchRoutes } from "../../src/uploads/routes.ts";
@@ -268,10 +269,16 @@ describe("BIOMETRICS_ENABLED feature flag", () => {
     expect(res.json).toEqual({ error: "biometrics_disabled" });
   });
 
-  test("model selection: the default model is runnable and unknown ids or versions fail at startup", () => {
-    const extractor = extractorFromConfig({ modelId: "tinycloud-spectral-stats", modelVersion: "" });
-    expect([extractor.modelId, extractor.modelVersion, extractor.dim]).toEqual(["tinycloud-spectral-stats", "1", 64]);
+  test("model selection: TitaNet-S is the default, SpectralStats remains registered, and unknown ids/versions fail at startup", () => {
+    const defaults = biometricsConfigFromEnv();
+    expect(defaults.modelId).toBe("nemo-en-titanet-small");
+    expect(defaults.scoring.minConfidence).toBe(0.60);
+    const titanet = extractorFromConfig({ modelId: "nemo-en-titanet-small", modelVersion: "" });
+    expect([titanet.modelId, titanet.modelVersion, titanet.dim]).toEqual(["nemo-en-titanet-small", "1", 192]);
+    const spectral = extractorFromConfig({ modelId: "tinycloud-spectral-stats", modelVersion: "" });
+    expect([spectral.modelId, spectral.modelVersion, spectral.dim]).toEqual(["tinycloud-spectral-stats", "1", 64]);
     expect(() => extractorFromConfig({ modelId: "nope", modelVersion: "" })).toThrow("Unknown BIOMETRICS_MODEL_ID");
+    expect(() => extractorFromConfig({ modelId: "nemo-en-titanet-small", modelVersion: "9" })).toThrow();
     expect(() => extractorFromConfig({ modelId: "tinycloud-spectral-stats", modelVersion: "9" })).toThrow();
   });
 });
@@ -434,8 +441,8 @@ describe("POST /v1/biometrics/voiceprint/extract", () => {
     const { post } = makeApp({ extractor });
     const res = await post("extract", enroll(VOICE_A(10)));
     expect(res.status).toBe(200);
-    expect(seen.inputs.length).toBe(1);
-    expect(seen.inputs[0]!.length).toBeGreaterThan(RATE * 9);
+    expect(seen.inputs.length).toBeGreaterThanOrEqual(3);
+    expect(seen.inputs.reduce((sum, buf) => sum + buf.length, 0)).toBeGreaterThan(RATE * 9);
     expect(allZero(seen.inputs)).toBe(true);
     expect(allZero(seen.outputs)).toBe(true);
   });
@@ -746,6 +753,76 @@ describe("in-memory audio helpers", () => {
     expect(speech.seconds).toBe(4);
     expect(speech.voiced.length).toBe(4 * RATE);
   });
+
+  test("normalizeSpeechGain boosts quiet -59 dBFS mic audio without clipping and leaves silence untouched", () => {
+    // Simulate a quiet -59 dBFS laptop microphone (~0.0011 RMS).
+    const quiet = Float32Array.from({ length: RATE }, (_, i) => 0.0015 * Math.sin((2 * Math.PI * 200 * i) / RATE));
+    const boosted = normalizeSpeechGain(quiet);
+    const boostedRms = Math.sqrt(boosted.reduce((s, v) => s + v * v, 0) / boosted.length);
+    const boostedPeak = boosted.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+    expect(boostedRms).toBeGreaterThan(0.05);
+    expect(boostedPeak).toBeLessThanOrEqual(0.9001);
+    boosted.fill(0);
+
+    // Silence stays zero.
+    const silent = new Float32Array(1_000);
+    const silentOut = normalizeSpeechGain(silent);
+    expect(allZero([silentOut])).toBe(true);
+  });
+});
+
+describe("TitaNetSmallExtractor (sherpa-onnx stdin/stdout protocol)", () => {
+  test("gain-normalizes PCM, pipes float32 over stdin, parses 192-dim float32 output, and zeroes scratch buffers", async () => {
+    let seenStdin: Uint8Array | null = null;
+    let seenArgs: string[] = [];
+    let returnedOut: Uint8Array | null = null;
+    const runner: EmbedRunner = async ({ args, stdinBytes }) => {
+      seenArgs = args;
+      seenStdin = stdinBytes;
+      // Verify stdin contains boosted float32 samples before returning.
+      const view = new DataView(stdinBytes.buffer, stdinBytes.byteOffset, stdinBytes.byteLength);
+      let peak = 0;
+      for (let i = 0; i < stdinBytes.byteLength / 4; i++) peak = Math.max(peak, Math.abs(view.getFloat32(i * 4, true)));
+      expect(peak).toBeGreaterThan(0.05);
+
+      const outBytes = new Uint8Array(TitaNetSmallExtractor.DIM * 4);
+      const outView = new DataView(outBytes.buffer);
+      for (let i = 0; i < TitaNetSmallExtractor.DIM; i++) outView.setFloat32(i * 4, i === 0 ? 3 : i === 1 ? 4 : 0, true);
+      returnedOut = outBytes;
+      return outBytes;
+    };
+
+    const extractor = new TitaNetSmallExtractor({ runner, threads: 2 });
+    const quiet = Float32Array.from({ length: RATE }, (_, i) => 0.0015 * Math.sin((2 * Math.PI * 180 * i) / RATE));
+    const embedding = await extractor.extract(quiet, RATE);
+    expect(seenArgs).toEqual(["/opt/sherpa-onnx/models/embedding.onnx", "/opt/sherpa-onnx/models/onnxruntime.config", "2", "16000"]);
+    expect(embedding.length).toBe(192);
+    expect(embedding[0]).toBe(3);
+    expect(embedding[1]).toBe(4);
+    // Both stdinBytes and rawOut must be wiped to zero in finally.
+    expect(allZero([seenStdin!, returnedOut!])).toBe(true);
+    embedding.fill(0);
+  });
+
+  test("rejects truncated, NaN, or zero-norm output and still zeroes buffers", async () => {
+    let capturedStdin: Uint8Array | null = null;
+    const badLength: EmbedRunner = async ({ stdinBytes }) => {
+      capturedStdin = stdinBytes;
+      return new Uint8Array(12);
+    };
+    await expect(new TitaNetSmallExtractor({ runner: badLength }).extract(new Float32Array(RATE).fill(0.1), RATE)).rejects.toThrow("byte length");
+    expect(allZero([capturedStdin!])).toBe(true);
+
+    const nanOut: EmbedRunner = async () => {
+      const buf = new Uint8Array(TitaNetSmallExtractor.DIM * 4);
+      new DataView(buf.buffer).setFloat32(0, Number.NaN, true);
+      return buf;
+    };
+    await expect(new TitaNetSmallExtractor({ runner: nanOut }).extract(new Float32Array(RATE).fill(0.1), RATE)).rejects.toThrow("non-finite");
+
+    const zeroOut: EmbedRunner = async () => new Uint8Array(TitaNetSmallExtractor.DIM * 4);
+    await expect(new TitaNetSmallExtractor({ runner: zeroOut }).extract(new Float32Array(RATE).fill(0.1), RATE)).rejects.toThrow("zero-norm");
+  });
 });
 
 // ---------- zero retention: disk and process output ----------
@@ -799,6 +876,206 @@ describe("zero retention (Details: TC-4611)", () => {
     } finally {
       await rm(scratch, { recursive: true, force: true });
       await rm(work, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("sealed voiceprint templates (AES-256-GCM TemplateOpener)", () => {
+  const sealKey = new Uint8Array(32).fill(0x5a);
+  const wrongKey = new Uint8Array(32).fill(0xa5);
+
+  test("parseKey32Env parses 64-hex and 32-byte base64url keys and rejects malformed values", () => {
+    expect(parseKey32Env("BIOMETRICS_SEAL_KEY", undefined)).toBeNull();
+    expect(parseKey32Env("BIOMETRICS_SEAL_KEY", "a".repeat(64))?.byteLength).toBe(32);
+    expect(parseKey32Env("BIOMETRICS_SEAL_KEY", Buffer.from(sealKey).toString("base64url"))?.byteLength).toBe(32);
+    expect(() => parseKey32Env("BIOMETRICS_SEAL_KEY", "short")).toThrow(/32 bytes/);
+  });
+
+  test("extract emits sealed_voiceprint when sealKey is set and createSealedTemplateOpener opens it for /match", async () => {
+    const extractor = new FakeExtractor();
+    const opener = createSealedTemplateOpener(sealKey, { allowPlain: false });
+    const config = { ...makeConfig(), sealKey, requireSealed: true };
+    const { post, templatesOpened } = makeApp({ config, extractor, openTemplate: opener });
+
+    const ex = await post("extract", {
+      consent_record_id: "c-sealed-1",
+      channel_type: "close_talk",
+      encoding: "pcm_s16le",
+      sample_rate: 16_000,
+      audio_b64: pcmB64(level(2_000, 10)),
+    });
+    expect(ex.status).toBe(200);
+    const vp = ex.json as Record<string, any>;
+    expect(vp.sealed_voiceprint?.schema).toBe(SEALED_VOICEPRINT_SCHEMA);
+    expect(vp.sealed_voiceprint?.alg).toBe("aes-256-gcm");
+
+    // Plain v1 is refused when allowPlain: false (BIOMETRICS_REQUIRE_SEALED=true).
+    const plainRes = await post("match", {
+      tracks: [track("t1", level(2_000, 6))],
+      candidates: [{ delegate_id: "d-plain", display_name: "Plain", voiceprint: vp }],
+    });
+    expect(plainRes.status).toBe(422);
+    expect(plainRes.json.error.code).toBe("biometrics_template_incompatible");
+
+    // Sealed envelope succeeds and zeroes opened template buffer afterwards.
+    const sealedRes = await post("match", {
+      tracks: [track("t1", level(2_000, 6))],
+      candidates: [{ delegate_id: "d-sealed", display_name: "Sealed Speaker", voiceprint: vp.sealed_voiceprint }],
+    });
+    expect(sealedRes.status).toBe(200);
+    expect(sealedRes.json.results[0]).toMatchObject({ track_id: "t1", delegate_id: "d-sealed", display_name: "Sealed Speaker", matched: true });
+    expect(allZero(templatesOpened)).toBe(true);
+  });
+
+  test("rejects tampered ciphertext, tampered AAD metadata, and wrong sealing key without leaking crypto details", async () => {
+    const extractor = new FakeExtractor();
+    const vec = l2Normalize(new Float32Array([1, 2, 3, 4]));
+    const sealed = sealVoiceprint(vec, {
+      dim: 4,
+      model_id: extractor.modelId,
+      model_version: extractor.modelVersion,
+      channel_type: "close_talk",
+      enrolled_speech_secs: 10,
+      calibration_version: "cosine-clip-v1",
+      consent_record_id: "c-tamper",
+    }, sealKey);
+
+    const opener = createSealedTemplateOpener(sealKey, { allowPlain: false });
+    const wrongOpener = createSealedTemplateOpener(wrongKey, { allowPlain: false });
+
+    // Tamper consent_record_id (bound via AAD)
+    await expect(opener({ ...sealed, consent_record_id: "c-other" }, extractor, "candidates[0].")).rejects.toMatchObject({
+      code: "biometrics_template_incompatible",
+    });
+    // Tamper ciphertext byte
+    const ct = Buffer.from(sealed.ciphertext_b64, "base64");
+    ct[0] = ct[0]! ^ 0xff;
+    await expect(opener({ ...sealed, ciphertext_b64: ct.toString("base64") }, extractor, "candidates[0].")).rejects.toMatchObject({
+      code: "biometrics_template_incompatible",
+    });
+    // Wrong key
+    await expect(wrongOpener(sealed, extractor, "candidates[0].")).rejects.toMatchObject({
+      code: "biometrics_template_incompatible",
+    });
+  });
+});
+
+describe("short-lived browser biometrics match tokens and CORS", () => {
+  test("mintMatchToken / verifyMatchToken enforces signature, scope, and expiry", () => {
+    const secret = new Uint8Array(32).fill(0x33);
+    const now = 1_800_000_000_000;
+    const minted = mintMatchToken({ projectId: "tinychat", secret, ttlSeconds: 120, nowMs: now });
+    expect(minted.token.startsWith("tcbm_")).toBe(true);
+    expect(verifyMatchToken(minted.token, secret, now + 60_000)).toMatchObject({ project_id: "tinychat", scope: "biometrics:match" });
+    expect(verifyMatchToken(minted.token, secret, now + 121_000)).toBeNull();
+    expect(verifyMatchToken(minted.token + "x", secret, now + 1_000)).toBeNull();
+    expect(verifyMatchToken(minted.token, new Uint8Array(32).fill(0x44), now + 1_000)).toBeNull();
+  });
+
+  test("batch app: /match-token mints tcbm_* that authenticates /match (with CORS) but is refused on /extract and /match-token", async () => {
+    const bioKey = "tc_live_biometrics_token_test_key";
+    const matchTokenSecret = new Uint8Array(32).fill(0x77);
+    const expectedHash = hashApiKey(bioKey);
+    const db = {
+      select: () => ({
+        from: () => ({
+          where: (cond: unknown) => ({
+            limit: async () => {
+              const chunks = (cond as { queryChunks?: unknown[] }).queryChunks ?? [];
+              const hit = chunks.some((ch) => (ch as { value?: unknown } | null)?.value === expectedHash);
+              return hit ? [{ projectId: "tinychat", scopes: ["biometrics:*"] }] : [];
+            },
+          }),
+        }),
+      }),
+    };
+    const extractor = new FakeExtractor();
+    const app = createBatchRoutes({
+      config: { ...batchConfigFromEnv(), corsOrigins: ["http://127.0.0.1:5173"] },
+      db: db as never,
+      log: captureLogger().log,
+      provider: null,
+      diarizer: null,
+      faults: noFaults,
+      workerId: "w-1",
+      biometrics: {
+        config: { ...makeConfig(), matchTokenSecret },
+        extractor,
+        verifier: allActive,
+        openTemplate: openPlainTemplate,
+        matchTokenSecret,
+        log: captureLogger().log,
+      },
+    });
+
+    // CORS preflight succeeds without auth for allowed origin
+    const preflight = await app.request("/v1/biometrics/voiceprint/match", {
+      method: "OPTIONS",
+      headers: { origin: "http://127.0.0.1:5173" },
+    });
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get("access-control-allow-origin")).toBe("http://127.0.0.1:5173");
+
+    // Server-to-server mint with biometrics:* key
+    const mintRes = await app.request("/v1/biometrics/voiceprint/match-token", {
+      method: "POST",
+      headers: { authorization: `Bearer ${bioKey}`, "content-type": "application/json" },
+      body: JSON.stringify({ ttl_seconds: 180 }),
+    });
+    expect(mintRes.status).toBe(201);
+    expect(mintRes.headers.get("cache-control")).toBe("no-store");
+    const { token } = (await mintRes.json()) as { token: string; expires_at: string; ttl_seconds: number };
+    expect(token.startsWith("tcbm_")).toBe(true);
+
+    // Browser calls /match directly with short-lived tcbm_* token
+    const matchRes = await app.request("/v1/biometrics/voiceprint/match", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, origin: "http://127.0.0.1:5173", "content-type": "application/json" },
+      body: JSON.stringify({ tracks: [track("t1", level(1_000, 6))], candidates: [candidate("d1", 1_000)] }),
+    });
+    expect(matchRes.status).toBe(200);
+    expect(matchRes.headers.get("access-control-allow-origin")).toBe("http://127.0.0.1:5173");
+
+    // tcbm_* token is strictly refused on /extract and /match-token
+    const extractWithMatchToken = await app.request("/v1/biometrics/voiceprint/extract", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(extractWithMatchToken.status).toBe(401);
+
+    const mintWithMatchToken = await app.request("/v1/biometrics/voiceprint/match-token", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(mintWithMatchToken.status).toBe(401);
+  });
+});
+
+describe("biometricsConfigFromEnv sealed-key guard", () => {
+  test("allows BIOMETRICS_REQUIRE_SEALED=true without BIOMETRICS_SEAL_KEY while BIOMETRICS_ENABLED is false, and throws once enabled", () => {
+    const prev = {
+      BIOMETRICS_ENABLED: process.env.BIOMETRICS_ENABLED,
+      BIOMETRICS_REQUIRE_SEALED: process.env.BIOMETRICS_REQUIRE_SEALED,
+      BIOMETRICS_SEAL_KEY: process.env.BIOMETRICS_SEAL_KEY,
+    };
+    try {
+      process.env.BIOMETRICS_ENABLED = "false";
+      process.env.BIOMETRICS_REQUIRE_SEALED = "true";
+      process.env.BIOMETRICS_SEAL_KEY = "";
+      const off = biometricsConfigFromEnv();
+      expect(off.enabled).toBe(false);
+      expect(off.requireSealed).toBe(true);
+      expect(off.sealKey).toBeNull();
+
+      process.env.BIOMETRICS_ENABLED = "true";
+      expect(() => biometricsConfigFromEnv()).toThrow("BIOMETRICS_REQUIRE_SEALED=true requires BIOMETRICS_SEAL_KEY");
+    } finally {
+      for (const [k, v] of Object.entries(prev)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
     }
   });
 });

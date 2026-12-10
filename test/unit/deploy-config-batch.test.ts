@@ -103,7 +103,18 @@ describe("infra/dstack-batch/app-compose.yaml", () => {
 
   test("takes only the expected sealed values and optional quiet-mode rollback flag", () => {
     const sealed = [...new Set([...composeConfig.matchAll(/(?<!\$)\$\{([A-Z0-9_]+)/g)].map((m) => m[1]))].sort();
-    expect(sealed).toEqual(["BATCH_TINFOIL_API_KEY", "BATCH_VAD_QUIET_MODE", "BETTERSTACK_SOURCE_TOKEN", "POSTGRES_PASSWORD", "PTX_BOOTSTRAP_KEYS"]);
+    expect(sealed).toEqual([
+      "BATCH_TINFOIL_API_KEY",
+      "BATCH_VAD_QUIET_MODE",
+      "BETTERSTACK_SOURCE_TOKEN",
+      "BIOMETRICS_DELEGATION_VERIFY_TOKEN",
+      "BIOMETRICS_DELEGATION_VERIFY_URL",
+      "BIOMETRICS_ENABLED",
+      "BIOMETRICS_REQUIRE_SEALED",
+      "BIOMETRICS_SEAL_KEY",
+      "POSTGRES_PASSWORD",
+      "PTX_BOOTSTRAP_KEYS",
+    ]);
     expect([...(envExample.match(/^[A-Z0-9_]+(?==)/gm) ?? [])].sort()).toEqual(sealed.filter((key) => key !== "BATCH_VAD_QUIET_MODE"));
     const services = render();
     expect(services.api!.environment.PTX_BOOTSTRAP_KEYS).toBe("");
@@ -449,7 +460,18 @@ exit 1` });
         // runStep has removed its temp directory; this copy contains only generated test values.
         const lines = readFileSync(capture, "utf8").trimEnd().split("\n");
         expect(lines.map((line) => line.slice(0, line.indexOf("="))).sort())
-          .toEqual(["BATCH_TINFOIL_API_KEY", "BATCH_VAD_QUIET_MODE", "BETTERSTACK_SOURCE_TOKEN", "POSTGRES_PASSWORD", "PTX_BOOTSTRAP_KEYS"]);
+          .toEqual([
+            "BATCH_TINFOIL_API_KEY",
+            "BATCH_VAD_QUIET_MODE",
+            "BETTERSTACK_SOURCE_TOKEN",
+            "BIOMETRICS_DELEGATION_VERIFY_TOKEN",
+            "BIOMETRICS_DELEGATION_VERIFY_URL",
+            "BIOMETRICS_ENABLED",
+            "BIOMETRICS_REQUIRE_SEALED",
+            "BIOMETRICS_SEAL_KEY",
+            "POSTGRES_PASSWORD",
+            "PTX_BOOTSTRAP_KEYS",
+          ]);
         expect(lines).toContain(`BATCH_VAD_QUIET_MODE=${mode}`);
         expect(lines).toContain(`POSTGRES_PASSWORD=${password}`);
         expect(lines).toContain(`BATCH_TINFOIL_API_KEY=${providerKey}`);

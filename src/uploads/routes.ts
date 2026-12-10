@@ -1,12 +1,13 @@
 import { sql } from "drizzle-orm";
 import { Hono, type Context } from "hono";
+import { MATCH_TOKEN_PREFIX, verifyMatchToken } from "../biometrics/match-token.ts";
 import { biometricsDisabled, biometricsRoutes } from "../biometrics/routes.ts";
 import { mountScopedGroups, type ScopedGroups } from "../api/app.ts";
 import type { AuthEnv } from "../api/auth.ts";
 import { ApiError } from "../domain/errors.ts";
 import { CONTENT_TYPES } from "./config.ts";
 import type { BatchContext } from "./context.ts";
-import { uploadCors } from "./cors.ts";
+import { biometricsMatchCors, uploadCors } from "./cors.ts";
 import { BatchError } from "./errors.ts";
 import { isSimulatedCrash } from "./faults.ts";
 import { activeJobStats, retentionLagSeconds } from "./ledger.ts";
@@ -243,6 +244,29 @@ export function createBatchRoutes(ctx: BatchContext) {
     // Off by default (Details: TC-4611): answered before authentication, no body read, no other route affected.
     app.all("/v1/biometrics", biometricsDisabled);
     app.all("/v1/biometrics/*", biometricsDisabled);
+  } else {
+    // Allow browser CORS preflight and short-lived `tcbm_*` match capabilities ONLY on `/v1/biometrics/voiceprint/match`.
+    // Every other `/v1/*` route (including `/extract` and `/match-token`) stays strictly behind `bearerAuth` + scope.
+    const bioDeps = ctx.biometrics;
+    app.use("/v1/biometrics/voiceprint/match", biometricsMatchCors(ctx.config.corsOrigins));
+    const bioRoutes = biometricsRoutes(bioDeps, correlationOf);
+    app.post("/v1/biometrics/voiceprint/match", async (c, next) => {
+      const header = c.req.header("authorization") ?? "";
+      const [scheme, token] = header.split(" ");
+      if (scheme?.toLowerCase() !== "bearer" || !token || !token.startsWith(MATCH_TOKEN_PREFIX)) {
+        return next();
+      }
+      const verified = bioDeps.matchTokenSecret ? verifyMatchToken(token, bioDeps.matchTokenSecret) : null;
+      if (!verified) throw new ApiError("unauthorized", "Invalid or expired biometrics match token");
+      const delegated = new Hono<AuthEnv>();
+      delegated.use("*", async (sub, subNext) => {
+        sub.set("project", { id: verified.project_id, scopes: ["biometrics:match"] });
+        await subNext();
+      });
+      delegated.route("/v1/biometrics", bioRoutes);
+      const res = await delegated.fetch(c.req.raw);
+      return res;
+    });
   }
   mountScopedGroups(app, ctx, batchGroups(ctx));
   return app;
