@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { biometricsFromEnv } from "../biometrics/routes.ts";
 import { createDb } from "../db/client.ts";
 import { logger } from "../log.ts";
 import { batchConfigFromEnv, type BatchConfig } from "../uploads/config.ts";
@@ -24,10 +25,14 @@ export function createBatchContext(overrides: Partial<BatchContext> & { config?:
     diarizer: overrides.diarizer !== undefined ? overrides.diarizer : diarizerFromConfig(config.diarization),
     faults: overrides.faults ?? faultsFromEnv(),
     workerId: overrides.workerId ?? `batch-worker:${process.pid}:${randomUUID()}`,
+    biometrics: overrides.biometrics ?? biometricsFromEnv(overrides.log ?? logger),
   };
 }
 
-/** Health, /v1/transcriptions* (transcriptions:*), /v1/admin/* (admin:*) and PUT /uploads/{id} (capability). */
+/**
+ * Health, /v1/transcriptions* (transcriptions:*), /v1/admin/* (admin:*), PUT /uploads/{id} (capability) and, only
+ * when BIOMETRICS_ENABLED=true, /v1/biometrics/* (biometrics:*).
+ */
 export function createBatchApp(ctx: BatchContext) {
   return createBatchRoutes(ctx);
 }

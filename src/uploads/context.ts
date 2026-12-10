@@ -1,3 +1,4 @@
+import type { BiometricsDeps } from "../biometrics/routes.ts";
 import type { Db } from "../db/client.ts";
 import type { Logger } from "../log.ts";
 import type { BatchConfig } from "./config.ts";
@@ -17,4 +18,6 @@ export interface BatchContext {
   faults: Faults;
   /** Durable identity of this process in transcription_workers / provider_dispatch_slots. */
   workerId: string;
+  /** Voiceprint endpoints (Details: TC-4611). Absent or disabled: /v1/biometrics/* answers 404 biometrics_disabled. */
+  biometrics?: BiometricsDeps;
 }
