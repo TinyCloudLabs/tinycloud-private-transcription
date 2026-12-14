@@ -212,6 +212,11 @@ export function isWhisperSilenceArtifact(text: string): boolean {
 export const FAINT_REGION = { maxMs: 3_000, belowDb: 20, thanksBelowDb: 10 };
 const BARE_THANKS = new Set(["thank you", "thank you so much", "thank you very much", "thanks"]);
 
+/** Difference in dB below the channel's speech level, rounded to 0.1 dB (the precision of `sliceDbfs`). */
+export function belowSpeechLevelDb(speechLevel: number, regionDbfs: number): number {
+  return Math.round((speechLevel - regionDbfs) * 10) / 10 + 0;
+}
+
 /** `belowSpeechDb`: how far the region's level is under its channel's speech level (`speechLevelDbfs`), in dB. */
 export function isFaintInvention(text: string, durationMs: number, belowSpeechDb: number): boolean {
   if (durationMs > FAINT_REGION.maxMs) return false;

@@ -2,7 +2,7 @@ import { and, asc, eq, gt, inArray, ne, sql } from "drizzle-orm";
 import { mkdir, rename } from "node:fs/promises";
 import { join } from "node:path";
 import { config as processConfig } from "../config.ts";
-import { isAssistantReply, isFaintInvention, isWhisperSilenceArtifact, isWhisperSoundCaption, speechLevelDbfs } from "../domain/hallucination.ts";
+import { belowSpeechLevelDb, isAssistantReply, isFaintInvention, isWhisperSilenceArtifact, isWhisperSoundCaption, speechLevelDbfs } from "../domain/hallucination.ts";
 import { installFatalLogHandlers } from "../log.ts";
 import { providerDispatchSlots, transcriptionAdmission, transcriptionAttempts, transcriptionProviderBlocks, transcriptionRegions, transcriptionResults, transcriptions, transcriptionWorkers, type TranscriptionRow } from "../db/schema.ts";
 import { pcmToWav } from "../providers/transcription/audio.ts";
@@ -235,9 +235,11 @@ async function runPipeline(ctx: BatchContext, job: TranscriptionRow, fence: Fenc
   }
   await ctx.faults.hit("worker.after_regions", { id: job.id });
 
-  // 3. One provider call at a time, through the durable single-slot arbiter. A two-channel job first measures how loud
-  //    each party speaks on its own channel, so a short faint region can be told from that party's speech (isFaintInvention).
-  const speechLevels = pcm.length === 2 ? await channelSpeechLevels(regions, pcm) : null;
+  // 3. One provider call at a time, through the durable single-slot arbiter. A two-channel Whisper job first measures how
+  //    loud each party speaks on its own channel, so a short faint region can be told from that party's speech (isFaintInvention).
+  const speechLevels = shouldMeasureChannelSpeechLevels(pcm.length, ctx.provider!.model, regions)
+    ? await channelSpeechLevels(regions, pcm, signal)
+    : null;
   const state = { rateLimitStreak: 0 };
   for (const region of regions) {
     if (region.status !== "pending") continue;
@@ -439,16 +441,43 @@ async function admitDispatch(ctx: BatchContext, fence: Fence, regionOrdinal: num
 
 type RegionRow = typeof transcriptionRegions.$inferSelect;
 
-/** Per channel, the level its speech reaches (`speechLevelDbfs` over that channel's regions, measured on its PCM). */
-async function channelSpeechLevels(regions: readonly RegionRow[], pcm: readonly string[]): Promise<number[]> {
-  return Promise.all(pcm.map(async (path, channel) => {
-    const own = regions.filter((region) => region.channel === channel);
-    const levels = await Promise.all(own.map(async (region) => {
-      const samples = await readPcmRange(path, region.startMs, region.endMs);
-      return { durationMs: region.endMs - region.startMs, dbfs: sliceDbfs(samples, 0, samples.length) };
-    }));
-    return speechLevelDbfs(levels);
-  }));
+/** Whether step 3 needs per-channel speech levels for the two-channel Whisper faint-region guard. */
+export function shouldMeasureChannelSpeechLevels(
+  channelCount: number,
+  model: string,
+  regions: readonly Pick<RegionRow, "status">[],
+): boolean {
+  return channelCount === 2
+    && isWhisperModel(model)
+    && regions.some((region) => region.status === "pending");
+}
+
+/**
+ * Per channel, the level its speech reaches (`speechLevelDbfs` over that channel's regions, measured on its PCM).
+ * Regions are read one at a time in sequence so PCM memory stays bounded to a single region and file-descriptor
+ * usage stays O(1), preserving the streaming-PCM invariant (`audio.ts`, `vad.ts`).
+ */
+export async function channelSpeechLevels(
+  regions: readonly Pick<RegionRow, "channel" | "startMs" | "endMs">[],
+  pcm: readonly string[],
+  signal?: AbortSignal,
+  readRange: (path: string, startMs: number, endMs: number) => Promise<Int16Array> = readPcmRange,
+): Promise<number[]> {
+  const result: number[] = [];
+  for (let channel = 0; channel < pcm.length; channel++) {
+    if (signal?.aborted) throw signal.reason ?? new Error("speech level measurement aborted");
+    const path = pcm[channel]!;
+    const levels: { durationMs: number; dbfs: number }[] = [];
+    for (const region of regions) {
+      if (region.channel !== channel) continue;
+      if (signal?.aborted) throw signal.reason ?? new Error("speech level measurement aborted");
+      const samples = await readRange(path, region.startMs, region.endMs);
+      if (signal?.aborted) throw signal.reason ?? new Error("speech level measurement aborted");
+      levels.push({ durationMs: region.endMs - region.startMs, dbfs: sliceDbfs(samples, 0, samples.length) });
+    }
+    result.push(speechLevelDbfs(levels));
+  }
+  return result;
 }
 
 async function dispatchRegion(
@@ -467,7 +496,7 @@ async function dispatchRegion(
   for (;;) {
     if (signal.aborted) throw new LostFence(fence.id);
     const samples = await readPcmRange(pcmPath, region.startMs, region.endMs);
-    const belowSpeechDb = speechLevel === null ? null : speechLevel - sliceDbfs(samples, 0, samples.length);
+    const belowSpeechDb = speechLevel === null ? null : belowSpeechLevelDb(speechLevel, sliceDbfs(samples, 0, samples.length));
     const wav = pcmToWav(samples, PCM_RATE);
     await ctx.faults.hit("worker.before_dispatch", { id: job.id });
     const admission = await admitDispatch(ctx, fence, region.ordinal);
