@@ -52,8 +52,17 @@ const INVITE_DELIMITERS: Readonly<Record<string, string>> = {
 
 /** The canonical Meet link for a URL in one of the Meet shapes, else null. */
 function meetCanonical(url: URL): string | null {
-  if (url.protocol !== "https:" && url.protocol !== "http:") return null;
   const host = url.hostname.toLowerCase();
+  if (url.protocol === "http:") {
+    const code = url.pathname.slice(1);
+    return host === "meet.google.com"
+      && url.username === ""
+      && url.password === ""
+      && url.port === ""
+      && MEET_CODE.test(code)
+      ? `https://meet.google.com/${code.toLowerCase()}` : null;
+  }
+  if (url.protocol !== "https:") return null;
   const segs = url.pathname.split("/").filter(Boolean);
   const canon = (code: string | undefined, keep: boolean) =>
     code !== undefined && MEET_CODE.test(code) ? `https://meet.google.com/${code.toLowerCase()}${keep ? url.search + url.hash : ""}` : null;
@@ -83,9 +92,11 @@ const parseLoose = (value: string): URL | null => {
  * slash): `/meet/<code>`, `/_meet/<code>`, `google.com/meet/<code>`, `g.co/meet/<code>`,
  * `tel.meet/<code>`, a Google redirect (`google.com/url?q=`), `accounts.google.com?continue=`,
  * `meet.app.goo.gl?link=`, and a bare code with or without dashes. A wrapper whose target is not a
- * Meet link throws and is never followed. Lookup targets keep their URL here, but `detectPlatform`
- * refuses them. Free text selects its first dashed-code or lookup target on the exact Meet host.
- * Other link-only inputs are returned unchanged. Details: TC-2181
+ * Meet link throws and is never followed. Plain HTTP targets upgrade to HTTPS only for exact
+ * `meet.google.com/<code>` (without userinfo or a non-default port, dropping query parameters);
+ * other HTTP inputs are refused with `invalid_meeting_url`. Lookup targets keep their URL here,
+ * but `detectPlatform` refuses them. Free text selects its first dashed-code or lookup target on
+ * the exact Meet host. Other HTTPS link-only inputs are returned unchanged. Details: TC-2181, TC-2246
  */
 export function normalizeMeetingUrl(raw: string): string {
   const text = raw.trim();
@@ -115,6 +126,11 @@ export function normalizeMeetingUrl(raw: string): string {
     }
     throw new ApiError("invalid_meeting_url", "meeting_url is not a valid URL");
   }
+  if (url.protocol === "http:") {
+    const canonical = meetCanonical(url);
+    if (!canonical) throw new ApiError("invalid_meeting_url", "meeting_url is not a valid URL");
+    return canonical;
+  }
   const host = url.hostname.toLowerCase();
   const wrapped = host === "accounts.google.com" ? url.searchParams.get("continue")
     : host === "meet.app.goo.gl" ? url.searchParams.get("link")
@@ -133,7 +149,7 @@ export function normalizeMeetingUrl(raw: string): string {
   }
   const canonical = meetCanonical(url);
   if (!canonical) return host === "meet.google.com" && !HAS_SCHEME.test(text) ? `https://${text}` : raw;
-  return HAS_SCHEME.test(text) && url.href.replace(/^http:/, "https:") === canonical ? text : canonical;
+  return HAS_SCHEME.test(text) && url.href === canonical ? text : canonical;
 }
 
 export function detectPlatform(meetingUrl: string, override?: string): DetectedPlatform {
