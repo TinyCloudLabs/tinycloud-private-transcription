@@ -468,6 +468,34 @@ test("a row id reused by a newer meeting on the same code is not deleted as the 
   expect([contents(m1), contents(m2)]).toEqual(before);
 });
 
+for (const [name, change] of [
+  ["created long after our meeting", (row: Vexa) => { row.created_at = at(row.created_at, 48 * HOUR); }],
+  ["joined by another bot", (row: Vexa) => { row.bot_container_id = `mtg-${row.id}-other`; }],
+] as const) {
+  test(`a reused row id is refused even when the code resolves to it: ${name}`, async () => {
+    const m = await completed();
+    const store = new FakeStore(new Set(objectsFor(m)));
+    h.ctx.artifactStore = store;
+    change(m.vexa);
+    const before = contents(m);
+    await refused(m.id, "provider_row_not_ours");
+    expect(deleteRequests()).toEqual([]);
+    expect(contents(m)).toEqual(before);
+    expect(store.deletes).toEqual([]);
+  });
+}
+
+test("a provider row gone before any attempt saved its owner is not confirmed, and no object is touched", async () => {
+  const m = await completed();
+  const store = new FakeStore(new Set(objectsFor(m)));
+  h.ctx.artifactStore = store;
+  h.vexa.meetings.delete(`${m.platform}/${m.native}`);
+  await refused(m.id, "provider_owner_unknown");
+  await refused(m.id, "provider_owner_unknown"); // the same answer every time
+  expect(deleteRequests()).toEqual([]);
+  expect(store.deletes).toEqual([]);
+});
+
 test("an old meeting whose own row is already purged deletes cleanly while a later meeting holds its code (F1)", async () => {
   const room = `Shared${++n}`;
   const m1 = await completed(room);

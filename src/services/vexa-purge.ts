@@ -22,8 +22,8 @@ export type { VexaPurgeSnapshot };
  * Every project shares one Vexa user, and a meeting CODE can recur (a standing room), so nothing here ever
  * works from the code alone: the Vexa row ids come only from what ptx recorded for THIS meeting. While the
  * code still resolves to that row the delete is addressed by code; once it resolves to another row, or to
- * none, the delete is addressed by our own row id, after `ownRowRefusal` has checked that the row is this
- * meeting's. The other row is never sent a delete. Anything else fails closed.
+ * none, the delete is addressed by our own row id. Either way `ownRowRefusal` first checks that the row under
+ * our id is this meeting's. The other row is never sent a delete. Anything else fails closed.
  */
 
 export const unverified = (reason: PurgeGap) => new ApiError("provider_unavailable", `Could not confirm the capture provider deleted the recording (${reason})`);
@@ -41,6 +41,8 @@ export type PurgeGap =
   | "provider_row_not_ours"
   /** The row under our recorded id lacks a fact needed to tell whether it is this meeting's. */
   | "provider_row_unproven"
+  /** The row was gone before its owner was saved, so its object prefixes cannot be named or checked. */
+  | "provider_owner_unknown"
   /** The row the code resolves to was deleted or marked deleted while we deleted ours. */
   | "other_row_changed";
 
@@ -117,9 +119,7 @@ export async function snapshotVexaMeeting(ctx: AppContext, meeting: MeetingRow, 
     try {
       const row = await ctx.vexa.getMeetingRow(id);
       // A reset Vexa database reuses ids: a row that is not this meeting's must never steer a delete.
-      if (!validId(row.user_id)) throw unverified("provider_row_unproven");
-      if (row.platform !== meeting.vexaPlatform || row.native_meeting_id !== meeting.vexaNativeMeetingId
-        || row.user_id !== (stored?.users[id] ?? row.user_id)) throw unverified("provider_row_not_ours");
+      requireOwnRow(ctx, meeting, row, stored?.users[id]);
       users[id] = row.user_id;
     } catch (error) {
       if (!notFound(error)) throw error;
@@ -134,7 +134,8 @@ function prefixesOf(snapshot: VexaPurgeSnapshot): string[] {
   const prefixes: string[] = [];
   for (const id of snapshot.ids) {
     const user = snapshot.users[id];
-    if (user === undefined) continue; // a planned row never had objects
+    // The owner is part of every prefix, and the row that named it was gone before any attempt could save it.
+    if (user === undefined) throw unverified("provider_owner_unknown");
     prefixes.push(`attributed-audio/${user}/${id}/`, `signal/${user}/${id}/`);
     for (const recording of snapshot.recordings[id] ?? []) prefixes.push(`recordings/${user}/${recording}/`);
   }
@@ -200,7 +201,7 @@ const deletionState = (row: VexaMeetingResponse | null) => row ? JSON.stringify(
 /**
  * Which rows to delete and how. Only rows ptx recorded for this meeting are ever listed. When the code no
  * longer resolves to our only remaining row (a later meeting reused it, or its newest row is a tombstone),
- * every row we delete must first pass `ownRowRefusal`. Call it, and `sendProviderDelete`, under the code lock.
+ * they are deleted by row id, each checked again right before (`ownRowRefusal`). Call it, and `sendProviderDelete`, under the code lock.
  */
 export async function planProviderDelete(ctx: AppContext, meeting: MeetingRow, snapshot: VexaPurgeSnapshot): Promise<ProviderDeletePlan> {
   const holding: VexaMeetingResponse[] = [];

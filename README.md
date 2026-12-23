@@ -302,10 +302,11 @@ transcript storage is an upsert and only the winning terminal transition emits a
   first attempt (`meetings.deletion_snapshot`) so a retry still checks every object prefix. Vexa's delete by
   platform + code reaches the newest row for that code, and a recurring code can name a later meeting's row. So
   ptx uses it only while Vexa resolves the code to the row recorded for THIS meeting. Otherwise it deletes a
-  recording by its own provider row (`DELETE /meetings/{row id}`), after checking that the row is this meeting's:
-  owner, platform, code, bot id where both sides have one, and a creation time that fits the meeting. The row the
-  code now names is never sent a delete and is compared before and after. A failed check answers 503 and keeps
-  our row: `provider_row_not_ours` (a fact differs), `provider_row_unproven` (a fact is missing),
+  recording by its own provider row (`DELETE /meetings/{row id}`). Every delete first checks that the row is this
+  meeting's: owner, platform, code, bot id where both sides have one, and a creation time that fits the meeting.
+  The row the code now names is never sent a delete and is compared before and after. A failed check answers 503
+  and keeps our row: `provider_row_not_ours` (a fact differs), `provider_row_unproven` (a fact is missing),
+  `provider_owner_unknown` (the row was gone before its owner was saved, so its objects cannot be checked),
   `other_row_changed`, or `provider_row_unlinked` (no row recorded). The check
   and the delete run under a Postgres advisory lock per platform + code that every bot start for that code
   also takes (`withVexaCodeLock`), so a new meeting cannot start in between; a meeting is reachable by its stored
