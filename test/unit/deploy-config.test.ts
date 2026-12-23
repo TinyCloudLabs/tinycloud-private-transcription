@@ -83,8 +83,8 @@ describe("infra/dstack/app-compose.yaml", () => {
 
   test("pins every deploy and runtime-pulled image to an approved immutable digest", () => {
     const expected = {
-      api: "ghcr.io/tinycloudlabs/tinycloud-private-transcription/api:7b62e629c2c7120975e30cf99912c5b0d8cb20b0@sha256:e792f48b244917024afd15c329f83b5caa2e1a63fc6f9aa79acd27cbe3b8561a",
-      worker: "ghcr.io/tinycloudlabs/tinycloud-private-transcription/api:7b62e629c2c7120975e30cf99912c5b0d8cb20b0@sha256:e792f48b244917024afd15c329f83b5caa2e1a63fc6f9aa79acd27cbe3b8561a",
+      api: "ghcr.io/tinycloudlabs/tinycloud-private-transcription/api:206fd6b6d46e541e8884bd96280c194a7f6fa813@sha256:f09f8962de1dc5578615c3cee2fea05d5276f8eeb0bc82c7b035027442a1108b",
+      worker: "ghcr.io/tinycloudlabs/tinycloud-private-transcription/api:206fd6b6d46e541e8884bd96280c194a7f6fa813@sha256:f09f8962de1dc5578615c3cee2fea05d5276f8eeb0bc82c7b035027442a1108b",
       "signal-capture": "ghcr.io/tinycloudlabs/tinycloud-private-transcription/signal-seat:c3cdff63e429720a79903384509337f3e67caf3d@sha256:1ebac9dc13cf868131abf9a1719b3a3a268058cae59e228bcddc75e51c57cf4f",
       "signal-control-provision": "curlimages/curl:8.10.1@sha256:d9b4541e214bcd85196d6e92e2753ac6d0ea699f0af5741f8c6cccbfcf00ef4b",
       "signal-capability-provision": "curlimages/curl:8.10.1@sha256:d9b4541e214bcd85196d6e92e2753ac6d0ea699f0af5741f8c6cccbfcf00ef4b",
