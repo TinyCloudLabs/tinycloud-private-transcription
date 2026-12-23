@@ -289,28 +289,31 @@ transcript storage is an upsert and only the winning terminal transition emits a
   `POST /v1/meetings/{id}/stop` to end immediately; tune `VEXA_MAX_TIME_LEFT_ALONE_MS` for longer silence.
 - **Vexa data retention on DELETE (TC-3136)**: `DELETE /v1/meetings/{id}` purges the capture provider's copy and
   proves it before it forgets the meeting. It stops a live bot, asks Vexa to delete the meeting (a terminal row
-  keeps a content-free tombstone: platform, native id, timestamps, bot name), then reads back that the Vexa row is
-  a completed-deletion tombstone, no recordings remain, the transcript has no segments, and the recording,
-  attributed-audio and signal-tape objects (`recordings/`, `attributed-audio/`, `signal/` under the project's
-  user) list empty. Anything unconfirmed answers retryable `503 provider_unavailable`, keeps our row and frees the
-  fence so the caller's retry resends the idempotent delete; our row is deleted last. The api service needs the
+  keeps a content-free tombstone: platform, native id, timestamps, bot name), then reads back by row id that the
+  transcript and the attributed audio are not found, no recordings remain, and the recording, attributed-audio and
+  signal-tape objects (`recordings/`, `attributed-audio/`, `signal/` under the project's user) list empty. A
+  purged row still answers `GET /meetings/{id}` and does not say that it was purged. "Not found" counts only when
+  the body is Vexa's own answer for that meeting; any other 404, such as a missing route, is refused
+  (`not_found_unproven`). Anything unconfirmed answers retryable `503 provider_unavailable`, keeps our row and frees
+  the fence so the caller's retry resends the idempotent delete; our row is deleted last. The api service needs the
   retention MinIO user (`VEXA_MINIO_*`) for the object check and starts only after `minio-init` has provisioned it
   (`depends_on: service_completed_successfully`); that user may list only under the three artifact prefixes
   (`s3:prefix` condition; a bucket-wide list is denied) and delete only under them. An unset endpoint or an
   unprovisioned credential makes DELETE fail retryable (`object_store_unconfigured` / `object_store_unavailable`) before anything is
   sent, never a skip. What Vexa held (row ids, owner, recording ids; numbers only) is saved on our row at the
-  first attempt (`meetings.deletion_snapshot`) so a retry still checks every object prefix. Vexa's delete
-  addresses a meeting by platform + code, and one Vexa user serves every project, so a recurring code can name
-  a later meeting's row: ptx sends the delete only when Vexa resolves the code to a row recorded for THIS
-  meeting, else it fails closed (`provider_row_mismatch`, `provider_row_unlinked`) and keeps our row. The check
-  and the delete run under a Postgres advisory lock per platform + code that every bot start for that code
-  also takes (`withVexaCodeLock`), so a new meeting cannot start in between; a meeting is reachable by its stored
+  first attempt (`meetings.deletion_snapshot`) so a retry still checks every object prefix. One Vexa user
+  serves every project and a code can recur, so ptx deletes by row id (`DELETE /meetings/{id}`), only the rows it
+  recorded for THIS meeting, on every attempt while they still answer. Right before each delete the row must match
+  this meeting: owner, platform, code, bot id where both sides have one, and creation time. Otherwise nothing is
+  sent and our row stays (`provider_row_not_ours`, `provider_row_unproven`, or `provider_row_unlinked` when no row
+  was recorded). The delete runs under a Postgres advisory lock per platform + code that every bot start for that
+  code also takes (`withVexaCodeLock`); a meeting is reachable by its stored
   provider code and by the code its URL names, so both are locked (sorted, all or none). A delete that finds a
   code busy aborts retryably having sent nothing, a start waits for it. The stop that precedes a delete of a
   still-running meeting runs inside the same lock. The lock covers starts and deletes made through ptx. Other
   code-addressed stops are NOT inside it: a user or API stop (`stopMeeting`), the cleanup stop for a meeting
   cancelled while its bot was being dispatched, and the join-deadline stop (`meeting-job.ts`).
-  An upstream delete-by-row-id would remove the race entirely. Backups expire under the provider's retention.
+  Backups expire under the provider's retention.
 - **Jitsi live validation** is marked pending upstream; it works against docker-jitsi-meet stable-11146-2
   (bot needs `https://` + hostname + a trusted cert).
 - **Live Vexa STT backend wiring and two-speaker/late-joiner acceptance remain deferred follow-ups**:

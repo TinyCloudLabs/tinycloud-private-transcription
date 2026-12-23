@@ -9,12 +9,13 @@ import type {
   VexaRecordingsResponse,
   VexaRecordingMasterResponse,
   VexaStopBotResponse,
-  VexaDeleteMeetingResponse,
   VexaAttributedAudioManifest,
 } from "./types.ts";
 
 /** Vexa's maximum /recordings page size. */
 const RECORDINGS_PAGE_LIMIT = 200;
+/** Vexa's own "not found" answers are under 100 bytes; a longer 404 body is not one of them. */
+const NOT_FOUND_BODY_LIMIT = 1024;
 
 export interface VexaClientOptions {
   baseUrl: string;
@@ -25,7 +26,11 @@ export interface VexaClientOptions {
 
 /** Thrown for any non-2xx from Vexa. Provider paths and bodies are deliberately never retained. */
 export class VexaHttpError extends Error {
-  constructor(readonly status: number) {
+  constructor(
+    readonly status: number,
+    /** The body of this 404 was exactly Vexa's "not found" for the requested meeting. A missing route also answers 404. */
+    readonly confirmedGone = false,
+  ) {
     super(`Vexa request failed with HTTP ${status}`);
   }
   get notFound() {
@@ -35,6 +40,27 @@ export class VexaHttpError extends Error {
   get conflict() {
     return this.status === 409;
   }
+}
+
+/** Whether a 404 body is exactly `{"detail": <expected>}`, as Vexa writes it. Reads a bounded part and keeps none of it. */
+async function saysNotFound(res: Response, expected: string): Promise<boolean> {
+  try {
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for await (const chunk of (res.body ?? []) as AsyncIterable<Uint8Array>) {
+      size += chunk.byteLength;
+      if (size > NOT_FOUND_BODY_LIMIT) return false;
+      chunks.push(chunk);
+    }
+    return (JSON.parse(Buffer.concat(chunks).toString("utf8")) as { detail?: unknown } | null)?.detail === expected;
+  } catch {
+    return false;
+  }
+}
+
+function rowId(meetingId: number): number {
+  if (!Number.isSafeInteger(meetingId) || meetingId <= 0) throw new ApiError("transcription_failed", "Invalid Vexa meeting identifier");
+  return meetingId;
 }
 
 export class VexaClient {
@@ -50,7 +76,8 @@ export class VexaClient {
     this.fetchImpl = opts.fetch ?? fetch;
   }
 
-  private async raw(method: string, path: string, body?: unknown, timeoutMs = this.timeoutMs): Promise<Response> {
+  /** `notFoundDetail` is the `detail` Vexa answers when the requested meeting itself is not there. */
+  private async raw(method: string, path: string, body?: unknown, timeoutMs = this.timeoutMs, notFoundDetail?: string): Promise<Response> {
     let res: Response;
     try {
       res = await this.fetchImpl(`${this.baseUrl}${path}`, {
@@ -72,14 +99,15 @@ export class VexaClient {
     if (!res.ok) {
       // Error pages regularly echo meeting URLs, native IDs, and authorization failures. Do not
       // place any provider-controlled response or request identity on an Error object/stack.
+      const confirmedGone = res.status === 404 && notFoundDetail !== undefined && await saysNotFound(res, notFoundDetail);
       await res.body?.cancel().catch(() => {});
-      throw new VexaHttpError(res.status);
+      throw new VexaHttpError(res.status, confirmedGone);
     }
     return res;
   }
 
-  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
-    const res = await this.raw(method, path, body);
+  private async request<T>(method: string, path: string, body?: unknown, notFoundDetail?: string): Promise<T> {
+    const res = await this.raw(method, path, body, undefined, notFoundDetail);
     if (res.status === 204) return undefined as T;
     return (await res.json()) as T;
   }
@@ -95,10 +123,14 @@ export class VexaClient {
     );
   }
 
+  /** GET /transcripts/by-id/{row id} → exactly that row's transcript; 404 once the row is gone or purged. */
+  getTranscriptById(meetingId: number) {
+    return this.request<VexaTranscriptionResponse>("GET", `/transcripts/by-id/${rowId(meetingId)}`, undefined, `Meeting ${meetingId} not found`);
+  }
+
   /** Contract endpoint. Range URLs are deliberately resolved only by this authenticated client. */
   getAttributedAudio(meetingId: number) {
-    if (!Number.isSafeInteger(meetingId) || meetingId <= 0) throw new ApiError("transcription_failed", "Invalid Vexa meeting identifier");
-    return this.request<VexaAttributedAudioManifest>("GET", `/meetings/${meetingId}/attributed-audio`);
+    return this.request<VexaAttributedAudioManifest>("GET", `/meetings/${rowId(meetingId)}/attributed-audio`, undefined, "attributed audio manifest not found");
   }
 
   /** DELETE /bots/{p}/{id} → {status:"stopping", meeting_id, native_meeting_id}; 404 once no bot is active. */
@@ -110,23 +142,21 @@ export class VexaClient {
   }
 
   /**
-   * DELETE /meetings/{p}/{id}. A PLANNED (idle/scheduled) row is removed; a terminal (completed/failed)
-   * row has its recordings, attributed audio and transcript purged and stays as a content-free
-   * tombstone (meeting-api, upstream #1293); a row the bot lifecycle still owns answers 409 (retry
-   * once it is terminal). The 200 receipt is not proof: callers verify with `getMeetingRow` and
-   * `listRecordings` before treating the provider copy as gone.
+   * DELETE /meetings/{row id} → 204. A PLANNED (idle/scheduled) row is removed; a terminal (completed/failed)
+   * row has its recordings, attributed audio and transcript purged and stays as a content-free tombstone; a
+   * row the bot lifecycle still owns answers 409 (retry once it is terminal). A repeat is accepted and
+   * finishes what an earlier one left. The 204 is not proof: callers read the provider back.
    */
-  deleteMeeting(platform: string, nativeMeetingId: string) {
-    return this.request<VexaDeleteMeetingResponse>(
-      "DELETE",
-      `/meetings/${encodeURIComponent(platform)}/${encodeURIComponent(nativeMeetingId)}`,
-    );
+  async deleteMeetingRow(meetingId: number): Promise<void> {
+    const res = await this.raw("DELETE", `/meetings/${rowId(meetingId)}`, undefined, undefined, "Meeting not found");
+    if (res.status === 204) return;
+    await res.body?.cancel().catch(() => {});
+    throw new VexaHttpError(res.status);
   }
 
-  /** GET /meetings/{row id} → the owner's row with its `data` (carries `artifact_deletion` once purged); 404 once the row is gone. */
+  /** GET /meetings/{row id} → the owner's row with its `data`; a purged row still answers. 404 once the row is gone. */
   getMeetingRow(meetingId: number) {
-    if (!Number.isSafeInteger(meetingId) || meetingId <= 0) throw new ApiError("transcription_failed", "Invalid Vexa meeting identifier");
-    return this.request<VexaMeetingResponse>("GET", `/meetings/${meetingId}`);
+    return this.request<VexaMeetingResponse>("GET", `/meetings/${rowId(meetingId)}`, undefined, "Meeting not found");
   }
 
   botStatus() {

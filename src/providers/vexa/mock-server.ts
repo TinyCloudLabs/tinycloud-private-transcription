@@ -35,6 +35,16 @@ interface MockMeeting extends VexaMeetingResponse {
   retain_on_delete?: boolean;
 }
 
+/** The user behind the mock's API key; it owns every row the mock creates. */
+const API_USER = 1;
+/** Keys meeting-api leaves out of `data` on every response, the owner's included (collector/projection.py 83-100). */
+const OMITTED_KEYS = ["webhook_secret", "webhook_secrets", "share_grants", "auth_userdata_path", "attributed_audio_manifest", "artifact_deletion"];
+/** Keys it also leaves out of list rows (collector/projection.py 55-67). */
+const LIST_OMITTED_KEYS = [...OMITTED_KEYS, "speaker_events", "bot_logs", "recordings", "status_transition", "chat_messages", "error_details", "last_error"];
+const isTerminal = (m: MockMeeting) => ["completed", "failed"].includes(m.status);
+/** Whether a delete purged this row. The marker is stored, never served. */
+const isPurged = (m: MockMeeting) => m.data?.artifact_deletion?.state === "completed";
+
 export interface MockVexaOptions {
   apiKey?: string;
   /** The user's max_concurrent_bots: POST /bots answers 429 at the cap, like meeting-api (TC-902). */
@@ -47,9 +57,10 @@ export function createMockVexa(opts: MockVexaOptions = {}) {
   const apiKey = opts.apiKey ?? "vxa_mock";
   /** The newest row per code, which is what Vexa's code-addressed routes resolve. */
   const meetings = new Map<string, MockMeeting>();
-  /** Older rows whose code was reused: still readable by row id, never reached by code. */
+  /** Older rows whose code was reused: still readable and deletable by row id, never reached by code. */
   const retired = new Map<number, MockMeeting>();
   const allRows = () => [...meetings.values(), ...retired.values()];
+  const rowById = (id: string) => allRows().find((m) => m.id === Number(id));
   const requests: { method: string; path: string; body?: unknown }[] = [];
   let nextId = 1;
   const key = (p: string, n: string) => `${p}/${n}`;
@@ -78,7 +89,7 @@ export function createMockVexa(opts: MockVexaOptions = {}) {
     if (!nativeId) return c.json({ detail: "native_meeting_id or meeting_url required" }, 422);
     const k = key(body.platform, nativeId);
     const existing = meetings.get(k);
-    if (existing && !["completed", "failed"].includes(existing.status)) {
+    if (existing && !isTerminal(existing)) {
       return c.json({ detail: "Bot already exists for this meeting" }, 409);
     }
     // Counts a leaving (stopping) bot too: PTX must not assume Vexa freed a slot when PTX did.
@@ -92,7 +103,7 @@ export function createMockVexa(opts: MockVexaOptions = {}) {
     if (existing) retired.set(existing.id, existing);
     const m: MockMeeting = {
       id,
-      user_id: 1,
+      user_id: API_USER,
       platform: body.platform,
       native_meeting_id: nativeId,
       constructed_meeting_url: body.meeting_url ?? null,
@@ -123,15 +134,15 @@ export function createMockVexa(opts: MockVexaOptions = {}) {
   app.get("/bots/status", (c) => {
     const running = [...meetings.values()]
       .filter((m) => ["requested", "joining", "awaiting_admission", "active", "stopping"].includes(m.status))
-      .map(strip);
+      .map((m) => strip(m));
     return c.json({ running, running_bots: running, count: running.length });
   });
 
-  app.get("/meetings", (c) => c.json({ meetings: [...meetings.values()].map(strip) }));
+  app.get("/meetings", (c) => c.json({ meetings: [...meetings.values()].map((m) => strip(m, LIST_OMITTED_KEYS)) }));
 
   app.get("/meetings/:id/attributed-audio", (c) => {
-    const m = allRows().find((meeting) => meeting.id === Number(c.req.param("id")));
-    return m?.attributed_audio_manifest ? c.json(m.attributed_audio_manifest) : c.json({ detail: "Attributed audio not found" }, 404);
+    const m = rowById(c.req.param("id"));
+    return m?.attributed_audio_manifest ? c.json(m.attributed_audio_manifest) : c.json({ detail: "attributed audio manifest not found" }, 404);
   });
   app.get("/meetings/:id/attributed-audio/ranges/:sequence", (c) => {
     const m = allRows().find((meeting) => meeting.id === Number(c.req.param("id")));
@@ -140,21 +151,29 @@ export function createMockVexa(opts: MockVexaOptions = {}) {
     return bytes ? new Response(bytes as unknown as ArrayBuffer, { headers: { "content-type": "application/octet-stream" } }) : c.json({ detail: "range not found" }, 404);
   });
 
+  const transcriptOf = (m: MockMeeting) => ({
+    id: m.id,
+    platform: m.platform,
+    native_meeting_id: m.native_meeting_id,
+    constructed_meeting_url: m.constructed_meeting_url,
+    status: m.status,
+    start_time: m.start_time,
+    end_time: m.end_time,
+    notes: null,
+    data: { ...strip(m).data, completion_reason: m.completion_reason, failure_stage: m.failure_stage },
+    segments: m.segments,
+  });
+  // A purged row has no transcript on either route, although its row stays readable (collector/app.py 143-238).
+  // Registered first, as in Vexa, so `by-id` is not read as a platform.
+  app.get("/transcripts/by-id/:id", (c) => {
+    const m = rowById(c.req.param("id"));
+    if (!m || m.transcript_missing || isPurged(m)) return c.json({ detail: `Meeting ${c.req.param("id")} not found` }, 404);
+    return c.json(transcriptOf(m));
+  });
   app.get("/transcripts/:platform/:native_meeting_id", (c) => {
     const m = meetings.get(key(c.req.param("platform"), c.req.param("native_meeting_id")));
-    if (!m || m.transcript_missing) return c.json({ detail: "Meeting not found" }, 404);
-    return c.json({
-      id: m.id,
-      platform: m.platform,
-      native_meeting_id: m.native_meeting_id,
-      constructed_meeting_url: m.constructed_meeting_url,
-      status: m.status,
-      start_time: m.start_time,
-      end_time: m.end_time,
-      notes: null,
-      data: { ...m.data, completion_reason: m.completion_reason, failure_stage: m.failure_stage },
-      segments: m.segments,
-    });
+    if (!m || m.transcript_missing || isPurged(m)) return c.json({ detail: `Meeting not found for platform ${c.req.param("platform")} and ID ${c.req.param("native_meeting_id")}` }, 404);
+    return c.json(transcriptOf(m));
   });
 
   const recordingsOf = (m: MockMeeting) => m.recording ? [{ id: m.id * 1000, meeting_id: m.id, media_files: [{ id: m.id * 1000 + 1, type: "audio" }] }] : [];
@@ -180,7 +199,7 @@ export function createMockVexa(opts: MockVexaOptions = {}) {
 
   app.delete("/bots/:platform/:native_meeting_id", (c) => {
     const m = meetings.get(key(c.req.param("platform"), c.req.param("native_meeting_id")));
-    if (!m || ["completed", "failed"].includes(m.status)) return c.json({ detail: "No active meeting for this bot" }, 404);
+    if (!m || isTerminal(m)) return c.json({ detail: "No active meeting for this bot" }, 404);
     m.status = "stopping";
     m.updated_at = now();
     return c.json({ status: "stopping", meeting_id: m.id, native_meeting_id: m.native_meeting_id });
@@ -191,34 +210,45 @@ export function createMockVexa(opts: MockVexaOptions = {}) {
   // is kept as a tombstone (`data.artifact_deletion.state = "completed"`), idempotently; any other
   // row the bot lifecycle still owns answers 409. `/_mock/*` can flip `planned` to exercise the
   // planned path, and `retain_on_delete` simulates a provider that accepts the delete but keeps data.
-  app.delete("/meetings/:platform/:native_meeting_id", (c) => {
-    const k = key(c.req.param("platform"), c.req.param("native_meeting_id"));
-    const m = meetings.get(k);
-    if (!m) return c.json({ detail: `Meeting not found for platform ${c.req.param("platform")} and ID ${c.req.param("native_meeting_id")}` }, 404);
+  // Both routes run the same delete; they differ in how the row is addressed and in the answer (collector/app.py 586-666).
+  /** The number of objects removed, or null while the bot lifecycle still owns the row. */
+  const deleteRow = (m: MockMeeting): number | null => {
     if (m.planned) {
-      meetings.delete(k);
-      return c.json({ status: "deleted", id: m.id, platform: m.platform, native_meeting_id: m.native_meeting_id });
+      for (const [k, row] of meetings) if (row === m) meetings.delete(k);
+      retired.delete(m.id);
+      return 0;
     }
-    if (!["completed", "failed"].includes(m.status)) return c.json({ detail: "Meeting artifacts can only be deleted after the lifecycle is terminal" }, 409);
-    let objects = 0;
-    if (!m.retain_on_delete) {
-      objects = (m.recording ? 1 : 0) + (m.attributed_audio?.size ?? 0);
-      m.segments = [];
-      m.recording = undefined;
-      m.attributed_audio = undefined;
-      m.attributed_audio_manifest = undefined;
-      m.data = { ...m.data, artifact_deletion: { state: "completed", scope: "primary_transcript_and_recording_storage" } };
-    }
+    if (!isTerminal(m)) return null;
+    if (m.retain_on_delete) return 0;
+    const objects = (m.recording ? 1 : 0) + (m.attributed_audio?.size ?? 0);
+    m.segments = [];
+    m.recording = undefined;
+    m.attributed_audio = undefined;
+    m.attributed_audio_manifest = undefined;
+    m.data = { ...m.data, artifact_deletion: { state: "completed", scope: "primary_transcript_and_recording_storage" } };
+    return objects;
+  };
+  const NOT_TERMINAL = { detail: "Meeting artifacts can only be deleted after the lifecycle is terminal" };
+  app.delete("/meetings/:platform/:native_meeting_id", (c) => {
+    const m = meetings.get(key(c.req.param("platform"), c.req.param("native_meeting_id")));
+    if (!m) return c.json({ detail: `Meeting not found for platform ${c.req.param("platform")} and ID ${c.req.param("native_meeting_id")}` }, 404);
+    const objects = deleteRow(m);
+    if (objects === null) return c.json(NOT_TERMINAL, 409);
     return c.json({
       status: "deleted", id: m.id, platform: m.platform, native_meeting_id: m.native_meeting_id,
-      deleted: "completed_meeting_artifacts", objects_deleted: objects, backup_residuals: "expire_under_deployment_retention_policy",
+      ...(m.planned ? {} : { deleted: "completed_meeting_artifacts", objects_deleted: objects, backup_residuals: "expire_under_deployment_retention_policy" }),
     });
   });
+  app.delete("/meetings/:id", (c) => {
+    const m = rowById(c.req.param("id"));
+    if (!m) return c.json({ detail: "Meeting not found" }, 404);
+    return deleteRow(m) === null ? c.json(NOT_TERMINAL, 409) : c.body(null, 204);
+  });
 
-  // Row-id read (the pinned meeting-api's GET /meetings/{id}): the owner's row with its `data`.
+  // Row-id read (collector/app.py 349-373): the owner's row with its `data`; a purged row still answers 200.
   app.get("/meetings/:id", (c) => {
-    const m = allRows().find((meeting) => meeting.id === Number(c.req.param("id")));
-    return m ? c.json(strip(m)) : c.json({ detail: "Meeting not found" }, 404);
+    const m = rowById(c.req.param("id"));
+    return m ? c.json({ ...strip(m), shared: m.user_id !== API_USER }) : c.json({ detail: "Meeting not found" }, 404);
   });
 
   // ---- test control ----
@@ -299,9 +329,13 @@ export function createMockVexa(opts: MockVexaOptions = {}) {
   return { app, meetings, retired, requests, apiKey };
 }
 
-function strip(m: { segments?: unknown; bot_name?: unknown; language?: unknown; meeting_url?: unknown; automatic_leave?: unknown; planned?: unknown; retain_on_delete?: unknown } & VexaMeetingResponse): VexaMeetingResponse {
-  const { segments: _s, bot_name: _b, language: _l, meeting_url: _u, automatic_leave: _a, planned: _p, retain_on_delete: _r, ...rest } = m;
-  return rest;
+/** A row as meeting-api answers it: without the mock's own fields and without the `data` keys it never serves. */
+function strip(m: MockMeeting, omitted = OMITTED_KEYS): VexaMeetingResponse {
+  const {
+    segments: _s, bot_name: _b, language: _l, meeting_url: _u, automatic_leave: _a, planned: _p, retain_on_delete: _r, transcript_missing: _t,
+    recording: _c, attributed_audio: _d, attributed_audio_manifest: _m, ...rest
+  } = m;
+  return { ...rest, data: Object.fromEntries(Object.entries(m.data ?? {}).filter(([k]) => !omitted.includes(k))) };
 }
 
 /** Start the mock on a port; returns the server + a control helper. */

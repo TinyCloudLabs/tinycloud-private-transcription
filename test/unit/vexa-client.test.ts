@@ -10,7 +10,7 @@ beforeAll(() => {
 });
 afterAll(() => mock.stop());
 
-test("createBot / getTranscript / stopBot / deleteMeeting against mock", async () => {
+test("createBot / getTranscript / stopBot / deleteMeetingRow against mock", async () => {
   const created = await client.createBot({
     platform: "jitsi",
     native_meeting_id: "Room@jitsi.local",
@@ -32,11 +32,76 @@ test("createBot / getTranscript / stopBot / deleteMeeting against mock", async (
   expect(stopped.status).toBe("stopping");
 
   // Real v0.12: rows the bot lifecycle owns are not deletable (409); planned rows are.
-  await expect(client.deleteMeeting("jitsi", "Room@jitsi.local")).rejects.toMatchObject({ status: 409, conflict: true });
+  await expect(client.deleteMeetingRow(created.id)).rejects.toMatchObject({ status: 409, conflict: true });
   await mock.control("jitsi", "Room@jitsi.local", { planned: true });
-  const deleted = await client.deleteMeeting("jitsi", "Room@jitsi.local");
-  expect(deleted.status).toBe("deleted");
+  expect(await client.deleteMeetingRow(created.id)).toBeUndefined(); // 204, no body
+  await expect(client.getMeetingRow(created.id)).rejects.toMatchObject({ status: 404, confirmedGone: true });
   await expect(client.getTranscript("jitsi", "Room@jitsi.local")).rejects.toBeInstanceOf(VexaHttpError);
+});
+
+test("a purged row: the row still answers and does not say it was purged; its transcript and attributed audio are not found", async () => {
+  const body = { platform: "jitsi" as const, native_meeting_id: "Reused@jitsi.local", meeting_url: "https://jitsi.local/Reused" };
+  const segments = (text: string) => [{ start: 0, end: 1, text, language: "en", completed: true }];
+  const older = await client.createBot(body);
+  await mock.control("jitsi", "Reused@jitsi.local", { status: "completed", segments: segments("old") });
+  const newer = await client.createBot(body);
+  await mock.control("jitsi", "Reused@jitsi.local", { status: "completed", segments: segments("new") });
+  // The code reaches only the newest row; a row id reaches exactly its own.
+  expect((await client.getTranscript("jitsi", "Reused@jitsi.local")).id).toBe(newer.id);
+  expect((await client.getTranscriptById(older.id)).segments[0]!.text).toBe("old");
+
+  await client.deleteMeetingRow(older.id);
+  await client.deleteMeetingRow(older.id); // a repeat is accepted
+  expect(mock.retired.get(older.id)!.data?.artifact_deletion).toMatchObject({ state: "completed" });
+  const row = await client.getMeetingRow(older.id);
+  expect(row).toMatchObject({ id: older.id, status: "completed", shared: false });
+  expect(row.data).not.toHaveProperty("artifact_deletion");
+  await expect(client.getTranscriptById(older.id)).rejects.toMatchObject({ status: 404, confirmedGone: true });
+  await expect(client.getAttributedAudio(older.id)).rejects.toMatchObject({ status: 404, confirmedGone: true });
+  expect((await client.getTranscriptById(newer.id)).segments[0]!.text).toBe("new");
+  // Once the newest row is purged the code finds nothing, although older rows exist.
+  await client.deleteMeetingRow(newer.id);
+  await expect(client.getTranscript("jitsi", "Reused@jitsi.local")).rejects.toMatchObject({ status: 404 });
+  const listed = await (await fetch(`${mock.baseUrl}/meetings`, { headers: { "X-API-Key": mock.apiKey } })).json() as { meetings: { id: number; data: object }[] };
+  expect(listed.meetings.find((m) => m.id === newer.id)!.data).not.toHaveProperty("artifact_deletion");
+});
+
+/** A client whose every request gets this one answer. */
+const answering = (body: string | ReadableStream | null, status = 404) => new VexaClient({ baseUrl: "http://vexa.invalid", apiKey: "k", fetch: (async () => new Response(body, { status })) as unknown as typeof fetch });
+const rowReads: [string, string, (c: VexaClient) => Promise<unknown>][] = [
+  ["getMeetingRow", "Meeting not found", (c) => c.getMeetingRow(41)],
+  ["deleteMeetingRow", "Meeting not found", (c) => c.deleteMeetingRow(41)],
+  ["getTranscriptById", "Meeting 41 not found", (c) => c.getTranscriptById(41)],
+  ["getAttributedAudio", "attributed audio manifest not found", (c) => c.getAttributedAudio(41)],
+];
+
+test.each(rowReads)("%s: only Vexa's own not-found body confirms that it is gone", async (_name, detail, call) => {
+  const outcome = async (body: string | ReadableStream | null, status = 404) => call(answering(body, status)).then(() => null, (e: VexaHttpError) => ({ status: e.status, gone: e.confirmedGone }));
+  expect(await outcome(JSON.stringify({ detail }))).toEqual({ status: 404, gone: true });
+  for (const body of [
+    JSON.stringify({ detail: "Not Found" }), // FastAPI: no such route
+    JSON.stringify({ detail: "Meeting 4 not found" }),
+    JSON.stringify({ detail: [detail] }),
+    JSON.stringify(detail), "null", "<html>Not Found</html>", "", null,
+    JSON.stringify({ detail, padding: "x".repeat(2_000) }),
+  ]) expect(await outcome(body)).toEqual({ status: 404, gone: false });
+  expect(await outcome(JSON.stringify({ detail }), 500)).toEqual({ status: 500, gone: false });
+});
+
+test("a not-found body that breaks off confirms nothing", async () => {
+  const broken = new ReadableStream({ pull(controller) { controller.error(new Error("cut")); } });
+  await expect(answering(broken).getMeetingRow(41)).rejects.toMatchObject({ status: 404, confirmedGone: false });
+});
+
+test("a delete by row id accepts 204 only, and a row id must be a positive integer", async () => {
+  await expect(answering(JSON.stringify({ status: "deleted" }), 200).deleteMeetingRow(41)).rejects.toMatchObject({ status: 200, confirmedGone: false });
+  const c = answering(null);
+  for (const id of [0, -1, 1.5, NaN]) {
+    await expect(c.deleteMeetingRow(id)).rejects.toThrow("Invalid Vexa meeting identifier");
+    expect(() => c.getMeetingRow(id)).toThrow("Invalid Vexa meeting identifier");
+    expect(() => c.getTranscriptById(id)).toThrow("Invalid Vexa meeting identifier");
+    expect(() => c.getAttributedAudio(id)).toThrow("Invalid Vexa meeting identifier");
+  }
 });
 
 test("real-shape transcript: epoch timing, turn ids, data.completion_reason", async () => {

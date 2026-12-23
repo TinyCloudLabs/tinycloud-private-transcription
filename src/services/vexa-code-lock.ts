@@ -4,15 +4,14 @@ import { detectPlatform } from "../domain/platform.ts";
 import { ApiError } from "../domain/errors.ts";
 
 /**
- * Serialises, per platform + meeting CODE, the two ptx paths that can create or destroy the Vexa row a
- * code resolves to: starting a bot (`POST /bots`) and the code-addressed delete (TC-3136).
+ * Serialises, per platform + meeting CODE, the ptx paths that create, stop or delete a Vexa row: starting a
+ * bot (`POST /bots`), and the stop and the delete of a meeting deletion (TC-3136).
  *
- * Vexa addresses a delete by code, and a code can recur (a standing Meet room). The delete is only sent
- * after Vexa resolves the code to one of OUR recorded rows; without this lock another meeting's bot start
- * could land between that check and the delete, and the delete would purge the newer meeting. Every
- * start goes through ptx, so holding one lock per code across "resolve + delete" (and across the start's
- * own provider call) closes that window. Taken as a transaction-scoped Postgres advisory lock: released on
- * commit, rollback or connection loss, so a crashed holder cannot leave it behind.
+ * Vexa addresses a stop by code, and a code can recur (a standing Meet room), so a deletion's stop must not
+ * meet another meeting's start. The delete itself goes by row id; under the lock two deletes for one code
+ * never overlap. Every start goes through ptx and holds the lock across its own provider call. Taken as a
+ * transaction-scoped Postgres advisory lock: released on commit, rollback or connection loss, so a crashed
+ * holder cannot leave it behind.
  *
  * - `wait` (a bot start): queues behind the holder for up to `LOCK_WAIT_MS`, then fails retryably.
  * - `try` (a delete): never queues. If the code is busy it fails at once with a retryable
@@ -67,7 +66,7 @@ export function meetingLockCodes(meeting: { meetingUrl: string; vexaNativeMeetin
 export async function withVexaCodeLock<T>(ctx: AppContext, platform: string, codes: LockCodes, mode: "wait" | "try", fn: () => Promise<T>): Promise<T> {
   const list = typeof codes === "string" ? [codes] : codes ?? [];
   const sorted = [...new Set(list.filter((code): code is string => code !== null))].sort();
-  if (sorted.length === 0) return fn(); // no code, nothing a code-addressed delete could resolve to
+  if (sorted.length === 0) return fn(); // no code to lock
   await takeSlot(mode);
   try {
     return await ctx.db.transaction(async (tx) => {
