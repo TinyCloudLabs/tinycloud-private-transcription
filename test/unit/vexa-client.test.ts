@@ -39,6 +39,28 @@ test("createBot / getTranscript / stopBot / deleteMeeting against mock", async (
   await expect(client.getTranscript("jitsi", "Room@jitsi.local")).rejects.toBeInstanceOf(VexaHttpError);
 });
 
+test("getTranscriptById / deleteMeetingRow reach one exact row, also when a later row reused its code", async () => {
+  const body = { platform: "jitsi" as const, native_meeting_id: "Reused@jitsi.local", meeting_url: "https://jitsi.local/Reused" };
+  const older = await client.createBot(body);
+  await expect(client.deleteMeetingRow(older.id)).rejects.toMatchObject({ status: 409, conflict: true });
+  await mock.control("jitsi", "Reused@jitsi.local", { status: "completed", segments: [{ start: 0, end: 1, text: "old", language: "en", completed: true }] });
+  const newer = await client.createBot(body);
+  await mock.control("jitsi", "Reused@jitsi.local", { status: "completed", segments: [{ start: 0, end: 1, text: "new", language: "en", completed: true }] });
+  expect((await client.getTranscript("jitsi", "Reused@jitsi.local")).id).toBe(newer.id);
+  expect((await client.getTranscriptById(older.id)).segments[0]!.text).toBe("old");
+
+  expect(await client.deleteMeetingRow(older.id)).toBeUndefined(); // 204, no body
+  await client.deleteMeetingRow(older.id); // a repeat is accepted
+  expect((await client.getMeetingRow(older.id)).data?.artifact_deletion).toMatchObject({ state: "completed" });
+  await expect(client.getTranscriptById(older.id)).rejects.toMatchObject({ status: 404 });
+  expect((await client.getTranscriptById(newer.id)).segments[0]!.text).toBe("new");
+  expect(await client.getMeetingRow(newer.id)).toMatchObject({ shared: false, status: "completed" });
+
+  await expect(client.deleteMeetingRow(999_999)).rejects.toMatchObject({ status: 404 });
+  expect(() => client.deleteMeetingRow(0)).toThrow("Invalid Vexa meeting identifier");
+  expect(() => client.getTranscriptById(1.5)).toThrow("Invalid Vexa meeting identifier");
+});
+
 test("real-shape transcript: epoch timing, turn ids, data.completion_reason", async () => {
   await client.createBot({ platform: "jitsi", native_meeting_id: "Shape@jitsi.local", meeting_url: "https://jitsi.local/Shape" });
   const epoch = Date.now() / 1000;

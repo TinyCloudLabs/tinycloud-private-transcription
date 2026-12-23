@@ -95,6 +95,12 @@ export class VexaClient {
     );
   }
 
+  /** GET /transcripts/by-id/{row id} → exactly that row's transcript; 404 once the row is gone or its artifacts are deleted. */
+  getTranscriptById(meetingId: number) {
+    if (!Number.isSafeInteger(meetingId) || meetingId <= 0) throw new ApiError("transcription_failed", "Invalid Vexa meeting identifier");
+    return this.request<VexaTranscriptionResponse>("GET", `/transcripts/by-id/${meetingId}`);
+  }
+
   /** Contract endpoint. Range URLs are deliberately resolved only by this authenticated client. */
   getAttributedAudio(meetingId: number) {
     if (!Number.isSafeInteger(meetingId) || meetingId <= 0) throw new ApiError("transcription_failed", "Invalid Vexa meeting identifier");
@@ -121,6 +127,12 @@ export class VexaClient {
       "DELETE",
       `/meetings/${encodeURIComponent(platform)}/${encodeURIComponent(nativeMeetingId)}`,
     );
+  }
+
+  /** DELETE /meetings/{row id} → 204. The same delete as `deleteMeeting`, for exactly this row, whatever its code resolves to. */
+  deleteMeetingRow(meetingId: number) {
+    if (!Number.isSafeInteger(meetingId) || meetingId <= 0) throw new ApiError("transcription_failed", "Invalid Vexa meeting identifier");
+    return this.request<void>("DELETE", `/meetings/${meetingId}`);
   }
 
   /** GET /meetings/{row id} → the owner's row with its `data` (carries `artifact_deletion` once purged); 404 once the row is gone. */

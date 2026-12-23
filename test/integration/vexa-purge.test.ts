@@ -1,6 +1,8 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import { eq, sql } from "drizzle-orm";
 import { meetings } from "../../src/db/schema.ts";
+import { ApiError } from "../../src/domain/errors.ts";
+import { VexaHttpError } from "../../src/providers/vexa/client.ts";
 import type { ArtifactStore } from "../../src/services/artifact-retention.ts";
 import { deleteMeeting, getMeetingById } from "../../src/services/meetings.ts";
 import { toVexaPlatform } from "../../src/providers/vexa/platform-map.ts";
@@ -16,7 +18,7 @@ beforeAll(async () => { h = await startHarness(); });
 afterAll(async () => h.stop());
 beforeEach(() => { h.vexa.requests.length = 0; });
 afterEach(() => { h.ctx.artifactStore = emptyArtifactStore; });
-/** Code-addressed deletes the mock has received (the call that can hit another meeting's row). */
+/** Every meeting delete the mock has received, by code or by row id. */
 const deleteRequests = () => h.vexa.requests.filter((r) => r.method === "DELETE" && r.path.startsWith("/meetings/"));
 
 class FakeStore implements ArtifactStore {
@@ -177,9 +179,9 @@ test("after an earlier attempt of unknown outcome, the retry verifies, finds the
   expect(h.vexa.meetings.get(`${m.platform}/${m.native}`)!.data?.artifact_deletion).toMatchObject({ state: "completed" });
 });
 
-// ---- F1: Vexa's delete addresses a meeting by CODE, and one Vexa user serves every project. ----
+// ---- F1: a meeting code can recur, and one Vexa user serves every project. ----
 
-/** Two projects' meetings on one recurring code: M1 is old and terminal, M2 is later, with its own user and data. */
+/** Two meetings on one recurring code, both under our Vexa user: M1 is old and terminal, the code resolves to M2. */
 async function sharedCode() {
   const room = `Shared${++n}`;
   const m1 = await completed(room);
@@ -187,29 +189,283 @@ async function sharedCode() {
   expect(m2.vexa.id).not.toBe(m1.vexa.id);
   expect(h.vexa.meetings.get(`${m1.platform}/${m1.native}`)).toBe(m2.vexa); // the code now resolves to M2's row
   expect(h.vexa.retired.get(m1.vexa.id)).toBe(m1.vexa);
-  m2.vexa.user_id = 2;
   return { m1, m2 };
 }
 
-test("deleting an old meeting never purges a later meeting that reuses its code: fails closed, nothing is sent (F1)", async () => {
+const recordOf = async (id: string) => (await h.ctx.db.select().from(meetings).where(eq(meetings.id, id)))[0]!;
+const remove = (id: string) => h.api(`/v1/meetings/${id}`, { method: "DELETE" });
+/** A refused delete: 503 with the reason, our record kept and its fence released for the next attempt. */
+async function refused(id: string, reason: string) {
+  const response = await remove(id);
+  expect(response.status).toBe(503);
+  expect((await response.json()).error.message).toContain(`(${reason})`);
+  expect(await recordOf(id)).toMatchObject({ dispatchBlocked: false, deletionToken: null, deletionProviderAdmittedAt: null });
+}
+/** Everything a delete of another meeting could have changed on this one. */
+const contents = (m: { vexa: Awaited<ReturnType<typeof completed>>["vexa"] }) => structuredClone({
+  status: m.vexa.status, data: m.vexa.data, segments: m.vexa.segments, recording: m.vexa.recording,
+});
+
+test("an old meeting whose code now resolves to a later meeting is deleted by its own row id; the later one is untouched (F1)", async () => {
   const { m1, m2 } = await sharedCode();
   const store = new FakeStore(new Set([...objectsFor(m1), ...objectsFor(m2)]));
   h.ctx.artifactStore = store;
-  const before = [...store.objects].sort();
-  const failed = await h.api(`/v1/meetings/${m1.id}`, { method: "DELETE" });
-  expect(failed.status).toBe(503);
-  expect((await failed.json()).error.message).toContain("provider_row_mismatch");
-  // M1's own row is kept for a retry; M2's Vexa row, recording, transcript and objects are untouched.
-  expect(await getMeetingById(h.ctx, m1.id)).not.toBeNull();
+  const later = contents(m2);
+  expect((await remove(m1.id)).status).toBe(204);
+  expect(await getMeetingById(h.ctx, m1.id)).toBeNull();
+  // One delete, addressed by M1's row id; nothing was sent for the code.
+  expect(deleteRequests().map((r) => r.path)).toEqual([`/meetings/${m1.vexa.id}`]);
+  expect(m1.vexa.data?.artifact_deletion).toMatchObject({ state: "completed" });
+  expect(m1.vexa.segments).toEqual([]);
+  expect(m1.vexa.recording).toBeUndefined();
   expect(await getMeetingById(h.ctx, m2.id)).not.toBeNull();
+  expect(contents(m2)).toEqual(later);
+  expect(later.segments.length).toBeGreaterThan(0);
+  expect(later.recording).toBeDefined();
+  expect([...store.objects].sort()).toEqual(objectsFor(m2).sort());
+  // The later meeting still deletes the usual way afterwards.
+  expect((await remove(m2.id)).status).toBe(204);
+  expect([...store.objects]).toEqual([]);
+});
+
+test("a later meeting of another provider user on the same code is neither resolved nor touched (F1)", async () => {
+  const { m1, m2 } = await sharedCode();
+  m2.vexa.user_id = 2;
+  const store = new FakeStore(new Set([...objectsFor(m1), ...objectsFor(m2)]));
+  h.ctx.artifactStore = store;
+  const later = contents(m2);
+  expect((await remove(m1.id)).status).toBe(204);
+  expect(m1.vexa.data?.artifact_deletion).toMatchObject({ state: "completed" });
+  expect(contents(m2)).toEqual(later);
+  expect([...store.objects].sort()).toEqual(objectsFor(m2).sort());
+});
+
+test("our row deletes by id when the code's newest row is an already deleted one", async () => {
+  const { m1, m2 } = await sharedCode();
+  h.ctx.artifactStore = new FakeStore(new Set([...objectsFor(m1), ...objectsFor(m2)]));
+  expect((await remove(m2.id)).status).toBe(204); // the code now resolves to nothing
+  h.vexa.requests.length = 0;
+  expect((await remove(m1.id)).status).toBe(204);
+  expect(deleteRequests().map((r) => r.path)).toEqual([`/meetings/${m1.vexa.id}`]);
+  expect(m1.vexa.data?.artifact_deletion).toMatchObject({ state: "completed" });
+});
+
+// Each case changes one fact on the row under M1's recorded id. The row is then not provably M1's, so nothing
+// is sent for it or for the row the code resolves to.
+type Vexa = Awaited<ReturnType<typeof completed>>["vexa"];
+const at = (iso: string, ms: number) => new Date(Date.parse(iso) + ms).toISOString();
+const HOUR = 3_600_000;
+const NOT_OURS: Array<[string, string, (row: Vexa) => void]> = [
+  ["another platform", "provider_row_not_ours", (row) => { row.platform = "zoom"; }],
+  ["another code", "provider_row_not_ours", (row) => { row.native_meeting_id = "someone-else"; }],
+  ["another bot", "provider_row_not_ours", (row) => { row.bot_container_id = `mtg-${row.id}-other`; }],
+  ["created before our meeting", "provider_row_not_ours", (row) => { row.created_at = at(row.created_at, -HOUR); }],
+  ["created after our meeting", "provider_row_not_ours", (row) => { row.created_at = at(row.created_at, HOUR); }],
+  ["no creation time", "provider_row_unproven", (row) => { row.created_at = null as unknown as string; }],
+];
+for (const [name, reason, change] of NOT_OURS) {
+  test(`a row that is not provably ours is never deleted: ${name} (${reason})`, async () => {
+    const { m1, m2 } = await sharedCode();
+    const store = new FakeStore(new Set([...objectsFor(m1), ...objectsFor(m2)]));
+    h.ctx.artifactStore = store;
+    change(m1.vexa);
+    const before = [contents(m1), contents(m2)];
+    await refused(m1.id, reason);
+    expect(deleteRequests()).toEqual([]);
+    expect([contents(m1), contents(m2)]).toEqual(before);
+    expect(store.deletes).toEqual([]);
+    expect(store.objects.size).toBe(6);
+  });
+}
+
+test("a row whose owner differs from the one saved at an earlier attempt is never deleted", async () => {
+  const { m1, m2 } = await sharedCode();
+  h.ctx.artifactStore = new FakeStore(new Set([...objectsFor(m1), ...objectsFor(m2)]));
+  await h.ctx.db.update(meetings).set({ deletionSnapshot: { ids: [m1.vexa.id], users: { [m1.vexa.id]: 7 }, recordings: {} } }).where(eq(meetings.id, m1.id));
+  await refused(m1.id, "provider_row_not_ours");
   expect(deleteRequests()).toEqual([]);
-  expect(m2.vexa.data?.artifact_deletion).toBeUndefined();
-  expect(m2.vexa.segments.length).toBeGreaterThan(0);
-  expect(m2.vexa.recording).toBeDefined();
-  expect([...store.objects].sort()).toEqual(before);
-  // The fence is released, so the owner's retry (or Vexa gaining a row-id delete) is not blocked.
-  const [row] = await h.ctx.db.select().from(meetings).where(eq(meetings.id, m1.id));
-  expect(row).toMatchObject({ dispatchBlocked: false, deletionToken: null, deletionProviderAdmittedAt: null });
+  expect((await recordOf(m1.id)).deletionSnapshot?.users).toEqual({ [m1.vexa.id]: 7 }); // the saved owner is kept
+});
+
+test("a missing bot id on the provider row is allowed when everything else fits", async () => {
+  const { m1 } = await sharedCode();
+  h.ctx.artifactStore = new FakeStore(new Set(objectsFor(m1)));
+  m1.vexa.bot_container_id = null;
+  expect((await remove(m1.id)).status).toBe(204);
+  expect(m1.vexa.data?.artifact_deletion).toMatchObject({ state: "completed" });
+});
+
+test("our row already gone is success only once its recordings and objects are proven gone too", async () => {
+  const { m1, m2 } = await sharedCode();
+  // Attempt 1 is refused by the provider, but what it held is saved.
+  h.ctx.artifactStore = new FakeStore(new Set(objectsFor(m1)));
+  m1.vexa.status = "stopping";
+  expect((await remove(m1.id)).status).toBe(503);
+  expect((await recordOf(m1.id)).deletionSnapshot).toEqual({ ids: [m1.vexa.id], users: { [m1.vexa.id]: 1 }, recordings: { [m1.vexa.id]: [m1.recordingId] } });
+  h.vexa.retired.delete(m1.vexa.id); // the provider row disappears
+  h.vexa.requests.length = 0;
+  h.ctx.artifactStore = new FakeStore(new Set(objectsFor(m1)), { ignoreDeletes: true });
+  await refused(m1.id, "objects_remain");
+  const store = new FakeStore(new Set([...objectsFor(m1), ...objectsFor(m2)]));
+  h.ctx.artifactStore = store;
+  expect((await remove(m1.id)).status).toBe(204);
+  expect(deleteRequests()).toEqual([]);
+  expect([...store.objects].sort()).toEqual(objectsFor(m2).sort());
+});
+
+test("a delete by row id that the provider accepts without deleting is not confirmed; the retry sends it again", async () => {
+  const { m1, m2 } = await sharedCode();
+  h.ctx.artifactStore = new FakeStore(new Set(objectsFor(m1)));
+  const later = contents(m2);
+  m1.vexa.retain_on_delete = true;
+  await refused(m1.id, "row_not_purged");
+  m1.vexa.retain_on_delete = false;
+  expect((await remove(m1.id)).status).toBe(204);
+  expect(deleteRequests().map((r) => r.path)).toEqual([`/meetings/${m1.vexa.id}`, `/meetings/${m1.vexa.id}`]);
+  expect(contents(m2)).toEqual(later);
+});
+
+test("a recording still listed on a deleted row is sent again by row id, so the retry converges", async () => {
+  const m = await completed();
+  h.ctx.artifactStore = new FakeStore(new Set(objectsFor(m)));
+  m.vexa.retain_on_delete = "recording";
+  await refused(m.id, "recordings_remain");
+  expect(m.vexa.data?.artifact_deletion).toMatchObject({ state: "completed" });
+  m.vexa.retain_on_delete = false;
+  expect((await remove(m.id)).status).toBe(204);
+  expect(deleteRequests().map((r) => r.path)).toEqual([`/meetings/${m.platform}/${encodeURIComponent(m.native)}`, `/meetings/${m.vexa.id}`]);
+  expect(m.vexa.recording).toBeUndefined();
+});
+
+test("a transcript still readable by row id is not confirmed", async () => {
+  const { m1 } = await sharedCode();
+  h.ctx.artifactStore = new FakeStore(new Set(objectsFor(m1)));
+  const original = h.ctx.vexa.getTranscriptById.bind(h.ctx.vexa);
+  const kept = await original(m1.vexa.id);
+  h.ctx.vexa.getTranscriptById = async () => kept;
+  try {
+    await refused(m1.id, "transcript_remains");
+  } finally {
+    h.ctx.vexa.getTranscriptById = original;
+  }
+  expect((await remove(m1.id)).status).toBe(204);
+});
+
+test("objects that remain after a delete by row id are not confirmed; the retry clears them without a second delete", async () => {
+  const { m1, m2 } = await sharedCode();
+  h.ctx.artifactStore = new FakeStore(new Set(objectsFor(m1)), { ignoreDeletes: true });
+  await refused(m1.id, "objects_remain");
+  const store = new FakeStore(new Set([...objectsFor(m1), ...objectsFor(m2)]));
+  h.ctx.artifactStore = store;
+  expect((await remove(m1.id)).status).toBe(204);
+  expect(deleteRequests().map((r) => r.path)).toEqual([`/meetings/${m1.vexa.id}`]);
+  expect([...store.objects].sort()).toEqual(objectsFor(m2).sort());
+});
+
+test("a provider error on the delete by row id releases the fence, and the retry completes", async () => {
+  const { m1, m2 } = await sharedCode();
+  h.ctx.artifactStore = new FakeStore(new Set(objectsFor(m1)));
+  const later = contents(m2);
+  const original = h.ctx.vexa.deleteMeetingRow.bind(h.ctx.vexa);
+  h.ctx.vexa.deleteMeetingRow = async () => { throw new VexaHttpError(500); };
+  try {
+    expect((await remove(m1.id)).status).toBe(503);
+    expect(await recordOf(m1.id)).toMatchObject({ dispatchBlocked: false, deletionToken: null, deletionProviderAdmittedAt: null });
+  } finally {
+    h.ctx.vexa.deleteMeetingRow = original;
+  }
+  expect((await remove(m1.id)).status).toBe(204);
+  expect(contents(m2)).toEqual(later);
+});
+
+for (const performed of [true, false]) {
+  test(`a delete by row id that times out ${performed ? "after" : "before"} the provider ran it converges on later attempts`, async () => {
+    const { m1, m2 } = await sharedCode();
+    h.ctx.artifactStore = new FakeStore(new Set([...objectsFor(m1), ...objectsFor(m2)]));
+    const later = contents(m2);
+    const original = h.ctx.vexa.deleteMeetingRow.bind(h.ctx.vexa);
+    let calls = 0;
+    h.ctx.vexa.deleteMeetingRow = async (id) => {
+      calls++;
+      if (performed) await original(id);
+      throw new ApiError("provider_timeout", "Meeting capture provider timed out");
+    };
+    try {
+      expect((await remove(m1.id)).status).toBe(503);
+    } finally {
+      h.ctx.vexa.deleteMeetingRow = async (id) => { calls++; return original(id); };
+    }
+    try {
+      // Outcome unknown: the admission is kept, and the next attempt reads the provider before anything else.
+      expect((await recordOf(m1.id)).deletionProviderAdmittedAt).not.toBeNull();
+      const expire = () => h.ctx.db.update(meetings).set({ deletionLeaseAt: new Date(0) }).where(eq(meetings.id, m1.id));
+      await expire();
+      if (!performed) {
+        await refused(m1.id, "row_not_purged");
+        expect(calls).toBe(1);
+      }
+      expect((await remove(m1.id)).status).toBe(204);
+      expect(calls).toBe(performed ? 1 : 2);
+      expect(contents(m2)).toEqual(later);
+    } finally {
+      h.ctx.vexa.deleteMeetingRow = original;
+    }
+  });
+}
+
+test("a provider that stops answering after the delete was sent leaves the outcome open; the retry confirms it", async () => {
+  const { m1 } = await sharedCode();
+  h.ctx.artifactStore = new FakeStore(new Set(objectsFor(m1)));
+  const originalDelete = h.ctx.vexa.deleteMeetingRow.bind(h.ctx.vexa);
+  const originalRead = h.ctx.vexa.getMeetingRow.bind(h.ctx.vexa);
+  h.ctx.vexa.deleteMeetingRow = async (id) => {
+    await originalDelete(id);
+    h.ctx.vexa.getMeetingRow = async () => { throw new VexaHttpError(502); };
+  };
+  try {
+    expect((await remove(m1.id)).ok).toBe(false);
+  } finally {
+    h.ctx.vexa.deleteMeetingRow = originalDelete;
+    h.ctx.vexa.getMeetingRow = originalRead;
+  }
+  expect(await getMeetingById(h.ctx, m1.id)).not.toBeNull();
+  await h.ctx.db.update(meetings).set({ deletionLeaseAt: new Date(0) }).where(eq(meetings.id, m1.id));
+  expect((await remove(m1.id)).status).toBe(204);
+});
+
+test("two deletes of the same old meeting at once send one delete by row id, and both end with it gone", async () => {
+  const { m1, m2 } = await sharedCode();
+  h.ctx.artifactStore = new FakeStore(new Set(objectsFor(m1)));
+  const later = contents(m2);
+  const record = await recordOf(m1.id);
+  await Promise.all(["a", "b"].map((owner) => deleteMeeting({ ...h.ctx, attributedWorkerId: `delete-${owner}` }, record)));
+  expect(deleteRequests().map((r) => r.path)).toEqual([`/meetings/${m1.vexa.id}`]);
+  expect(await getMeetingById(h.ctx, m1.id)).toBeNull();
+  expect(contents(m2)).toEqual(later);
+});
+
+test("a delete that also changed the row the code resolves to is not confirmed", async () => {
+  const { m1, m2 } = await sharedCode();
+  h.ctx.artifactStore = new FakeStore(new Set(objectsFor(m1)));
+  const original = h.ctx.vexa.deleteMeetingRow.bind(h.ctx.vexa);
+  h.ctx.vexa.deleteMeetingRow = async (id) => { await original(id); await original(m2.vexa.id); };
+  try {
+    await refused(m1.id, "other_row_changed");
+  } finally {
+    h.ctx.vexa.deleteMeetingRow = original;
+  }
+});
+
+test("a row id reused by a newer meeting on the same code is not deleted as the old meeting's", async () => {
+  const { m1, m2 } = await sharedCode();
+  h.ctx.artifactStore = new FakeStore(new Set(objectsFor(m1)));
+  // The provider's rows were recreated: M1's id now belongs to a meeting held long after M1, on the same code.
+  m1.vexa.created_at = at(m1.vexa.created_at, 48 * HOUR);
+  m1.vexa.bot_container_id = null;
+  const before = [contents(m1), contents(m2)];
+  await refused(m1.id, "provider_row_not_ours");
+  expect(deleteRequests()).toEqual([]);
+  expect([contents(m1), contents(m2)]).toEqual(before);
 });
 
 test("an old meeting whose own row is already purged deletes cleanly while a later meeting holds its code (F1)", async () => {
@@ -217,7 +473,6 @@ test("an old meeting whose own row is already purged deletes cleanly while a lat
   const m1 = await completed(room);
   await h.ctx.vexa.deleteMeeting(m1.platform, m1.native); // M1's row is purged while the code still resolves to it
   const m2 = await completed(room);
-  m2.vexa.user_id = 2;
   // Vexa's own purge already removed M1's recording objects (only signal/attributed tapes are ptx's to clear).
   const store = new FakeStore(new Set([...objectsFor(m1).filter((k) => !k.startsWith("recordings/")), ...objectsFor(m2)]));
   h.ctx.artifactStore = store;
@@ -243,7 +498,7 @@ test("a meeting that reached Vexa but has no recorded Vexa row never deletes by 
   expect(await getMeetingById(h.ctx, m.id)).not.toBeNull();
 });
 
-test("a delete is refused while a bot start for the same code is in flight, and a retry then leaves the newer meeting alone (R1)", async () => {
+test("a delete is refused while a bot start for the same code is in flight, and a retry then deletes only the older row (R1)", async () => {
   const a = await completed();
   const store = new FakeStore(new Set(objectsFor(a)));
   h.ctx.artifactStore = store;
@@ -262,15 +517,14 @@ test("a delete is refused while a bot start for the same code is in flight, and 
   expect(deleteRequests()).toEqual([]);
   release.resolve();
   await start;
-  // The start has landed: the code now names the newer meeting's row, which is not ours to delete.
-  const retry = await deleteMeeting(h.ctx, (await getMeetingById(h.ctx, a.id))!).then(() => null, (e: unknown) => e as Error);
-  expect(retry).toMatchObject({ code: "provider_unavailable" });
-  expect(retry?.message).toContain("provider_row_mismatch");
-  expect(deleteRequests()).toEqual([]);
+  // The start has landed: the code now names the newer meeting's row, so ours is deleted by its own id.
+  await deleteMeeting(h.ctx, (await getMeetingById(h.ctx, a.id))!);
+  expect(await getMeetingById(h.ctx, a.id)).toBeNull();
+  expect(deleteRequests().map((r) => r.path)).toEqual([`/meetings/${a.vexa.id}`]);
   const newer = h.vexa.meetings.get(`${a.platform}/${a.native}`)!;
   expect(newer.id).toBe(newerId);
+  expect(newer.status).toBe("requested");
   expect(newer.data?.artifact_deletion).toBeUndefined();
-  expect(await getMeetingById(h.ctx, a.id)).not.toBeNull(); // our row stays
 });
 
 test("a bot start waits for an in-flight delete of the same code (R1)", async () => {

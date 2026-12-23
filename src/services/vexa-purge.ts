@@ -3,6 +3,7 @@ import { ApiError } from "../domain/errors.ts";
 import { VexaHttpError } from "../providers/vexa/client.ts";
 import { artifactStoreFromConfig, linkedVexaMeetingIds, type ArtifactStore } from "./artifact-retention.ts";
 import type { MeetingRow, VexaPurgeSnapshot } from "../db/schema.ts";
+import type { VexaMeetingResponse } from "../providers/vexa/types.ts";
 
 export type { VexaPurgeSnapshot };
 
@@ -12,15 +13,17 @@ export type { VexaPurgeSnapshot };
  * Vexa's DELETE receipt is not evidence: a 200 can come from a provider that kept the data, and the
  * least-privilege MinIO user ptx already has is the only way to see signal tapes. So after the delete
  * we READ BACK: the meeting row is gone or marked `artifact_deletion = completed`, no recording is
- * listed, the transcript is empty, and every object prefix that belongs to the meeting lists empty.
+ * listed, the transcript is empty or gone (all three read by row id), and every object prefix that
+ * belongs to the meeting lists empty.
  * Anything else is "unverified": the caller keeps its own row and surfaces a retryable error, so the
  * owner's next delete (idempotent) runs the whole check again. Nothing here ever logs ids, URLs,
  * object keys or transcript text.
  *
- * Every project shares one Vexa user and Vexa's delete addresses a meeting by platform + meeting CODE,
- * and a code can recur. So nothing here ever works from the code alone: the Vexa row ids come only from
- * what ptx recorded for THIS meeting, and the code-addressed delete is sent only after Vexa resolves
- * that code to one of those rows (`providerDeleteTarget`). Anything else fails closed.
+ * Every project shares one Vexa user, and a meeting CODE can recur (a standing room), so nothing here ever
+ * works from the code alone: the Vexa row ids come only from what ptx recorded for THIS meeting. While the
+ * code still resolves to that row the delete is addressed by code; once it resolves to another row, or to
+ * none, the delete is addressed by our own row id, after `ownRowRefusal` has checked that the row is this
+ * meeting's. The other row is never sent a delete. Anything else fails closed.
  */
 
 export const unverified = (reason: PurgeGap) => new ApiError("provider_unavailable", `Could not confirm the capture provider deleted the recording (${reason})`);
@@ -34,8 +37,12 @@ export type PurgeGap =
   | "object_store_unconfigured"
   /** ptx recorded no Vexa row for a meeting that reached Vexa: nothing proves which row is ours. */
   | "provider_row_unlinked"
-  /** Vexa's code-addressed delete would hit a row that is not this meeting's. */
-  | "provider_row_mismatch";
+  /** The row under our recorded id is another meeting's: owner, platform, code, bot or creation time differs. */
+  | "provider_row_not_ours"
+  /** The row under our recorded id lacks a fact needed to tell whether it is this meeting's. */
+  | "provider_row_unproven"
+  /** The row the code resolves to was deleted or marked deleted while we deleted ours. */
+  | "other_row_changed";
 
 const notFound = (error: unknown) => error instanceof VexaHttpError && error.notFound;
 const validId = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
@@ -54,6 +61,48 @@ export function purgeObjectStore(ctx: AppContext): ArtifactStore {
   return store;
 }
 
+/** Allowed distance between ptx's clock and Vexa's `created_at`, plus the time a dispatch can lag a stop. */
+const ROW_CREATED_SLACK_MS = 5 * 60_000;
+
+/** Epoch ms of a Vexa timestamp. Vexa stores UTC; one without a zone is read as UTC, not as local time. */
+function vexaTime(value: unknown): number {
+  if (typeof value !== "string") return NaN;
+  return Date.parse(/(?:z|[+-]\d\d:?\d\d)$/i.test(value) ? value : `${value}Z`);
+}
+
+/** Whether a Vexa row was created while this meeting could have been dispatched. */
+function createdForMeeting(meeting: Pick<MeetingRow, "createdAt" | "startedAt" | "endedAt">, created: number): boolean {
+  const until = (meeting.startedAt ?? meeting.endedAt ?? new Date()).getTime();
+  return created >= meeting.createdAt.getTime() - ROW_CREATED_SLACK_MS && created <= until + ROW_CREATED_SLACK_MS;
+}
+
+/**
+ * Why a Vexa row must not be deleted as this meeting's, or null when it is this meeting's. The row must
+ * belong to our Vexa user (and to the owner saved by an earlier attempt), carry our platform and code, be
+ * created while this meeting was being dispatched, and name our bot where both sides recorded one.
+ */
+export function ownRowRefusal(meeting: MeetingRow, row: VexaMeetingResponse, savedOwner: number | undefined): { reason: PurgeGap; check: string } | null {
+  const created = vexaTime(row.created_at);
+  const notOurs = (check: string) => ({ reason: "provider_row_not_ours" as const, check });
+  const unproven = (check: string) => ({ reason: "provider_row_unproven" as const, check });
+  if (row.shared === true || (savedOwner !== undefined && validId(row.user_id) && row.user_id !== savedOwner)) return notOurs("row_owner");
+  if (row.platform !== meeting.vexaPlatform) return notOurs("row_platform");
+  if (row.native_meeting_id && meeting.vexaNativeMeetingId && row.native_meeting_id !== meeting.vexaNativeMeetingId) return notOurs("row_code");
+  if (row.bot_container_id && meeting.vexaBotId && row.bot_container_id !== meeting.vexaBotId) return notOurs("row_bot");
+  if (!Number.isNaN(created) && !createdForMeeting(meeting, created)) return notOurs("row_created");
+  if (row.shared !== false || !validId(row.user_id)) return unproven("row_owner_missing");
+  if (!row.native_meeting_id || !meeting.vexaNativeMeetingId) return unproven("row_code_missing");
+  if (Number.isNaN(created)) return unproven("row_created_missing");
+  return null;
+}
+
+function requireOwnRow(ctx: AppContext, meeting: MeetingRow, row: VexaMeetingResponse, savedOwner: number | undefined): void {
+  const refusal = ownRowRefusal(meeting, row, savedOwner);
+  if (!refusal) return;
+  ctx.log.warn("capture provider row is not proven to be this meeting's", { meetingId: meeting.id, stage: "delete_row_check", code: refusal.check });
+  throw unverified(refusal.reason);
+}
+
 /**
  * What the provider holds for this meeting, from the Vexa rows ptx itself recorded for it. Read BEFORE
  * the provider delete (a purged tombstone no longer lists its recordings) and unioned with the snapshot
@@ -68,9 +117,9 @@ export async function snapshotVexaMeeting(ctx: AppContext, meeting: MeetingRow, 
     try {
       const row = await ctx.vexa.getMeetingRow(id);
       // A reset Vexa database reuses ids: a row that is not this meeting's must never steer a delete.
-      if (!validId(row.user_id) || row.platform !== meeting.vexaPlatform || row.native_meeting_id !== meeting.vexaNativeMeetingId) {
-        throw unverified("provider_row_mismatch");
-      }
+      if (!validId(row.user_id)) throw unverified("provider_row_unproven");
+      if (row.platform !== meeting.vexaPlatform || row.native_meeting_id !== meeting.vexaNativeMeetingId
+        || row.user_id !== (stored?.users[id] ?? row.user_id)) throw unverified("provider_row_not_ours");
       users[id] = row.user_id;
     } catch (error) {
       if (!notFound(error)) throw error;
@@ -121,45 +170,78 @@ async function rowOrNull(ctx: AppContext, id: number) {
   }
 }
 
+const purged = (row: VexaMeetingResponse) => row.data?.artifact_deletion?.state === "completed";
+
+/** The first thing Vexa still holds under one row id, or null once the row, its recordings and its transcript are gone. */
+async function rowGap(ctx: AppContext, id: number, row: VexaMeetingResponse | null): Promise<PurgeGap | null> {
+  // A planned row is removed outright (404). A terminal row stays as a tombstone that says it was purged.
+  if (row && !purged(row)) return "row_not_purged";
+  if ((await ctx.vexa.listRecordings({ meetingId: id })).recordings.length) return "recordings_remain";
+  try {
+    if ((await ctx.vexa.getTranscriptById(id)).segments?.length) return "transcript_remains";
+  } catch (error) {
+    if (!notFound(error)) throw error;
+  }
+  return null;
+}
+
+export interface ProviderDeletePlan {
+  /** This meeting's own rows that still hold data; empty when there is nothing left to delete. */
+  rows: number[];
+  /** The code resolves to our only remaining row, so the code-addressed delete reaches exactly that row. */
+  byCode: boolean;
+  /** The row the code resolves to when that is not one of ours, as it was before our delete. */
+  other: { id: number; state: string } | null;
+}
+
+/** The part of a row that any Vexa delete changes: its existence and its deletion marker. */
+const deletionState = (row: VexaMeetingResponse | null) => row ? JSON.stringify(row.data?.artifact_deletion ?? null) : "gone";
+
 /**
- * Whether the code-addressed Vexa delete must be sent, and only if it is safe to: it is sent solely when
- * one of this meeting's own rows still holds data AND Vexa resolves the platform + code to one of those
- * rows. If the code now names a different row (a later meeting reused it), the delete would purge
- * someone else's recording, so it fails closed until Vexa can delete by row id.
+ * Which rows to delete and how. Only rows ptx recorded for this meeting are ever listed. When the code no
+ * longer resolves to our only remaining row (a later meeting reused it, or its newest row is a tombstone),
+ * every row we delete must first pass `ownRowRefusal`. Call it, and `sendProviderDelete`, under the code lock.
  */
-export async function providerDeleteTarget(ctx: AppContext, meeting: MeetingRow, snapshot: VexaPurgeSnapshot): Promise<"delete" | "nothing_to_delete"> {
-  let holdsData = false;
+export async function planProviderDelete(ctx: AppContext, meeting: MeetingRow, snapshot: VexaPurgeSnapshot): Promise<ProviderDeletePlan> {
+  const holding: VexaMeetingResponse[] = [];
   for (const id of snapshot.ids) {
     const row = await rowOrNull(ctx, id);
-    if (row && row.data?.artifact_deletion?.state !== "completed") holdsData = true;
+    if (row && await rowGap(ctx, id, row)) holding.push(row);
   }
-  if (!holdsData) return "nothing_to_delete";
+  const rows = holding.map((row) => row.id);
+  if (!rows.length) return { rows, byCode: false, other: null };
   let resolved: number | null = null;
   try {
     resolved = (await ctx.vexa.getTranscript(meeting.vexaPlatform!, meeting.vexaNativeMeetingId!)).id;
   } catch (error) {
     if (!notFound(error)) throw error;
   }
-  if (resolved === null || !snapshot.ids.includes(resolved)) throw unverified("provider_row_mismatch");
-  return "delete";
+  if (rows.length === 1 && rows[0] === resolved) return { rows, byCode: true, other: null };
+  for (const row of holding) requireOwnRow(ctx, meeting, row, snapshot.users[row.id]);
+  const other = resolved !== null && !snapshot.ids.includes(resolved)
+    ? { id: resolved, state: deletionState(await rowOrNull(ctx, resolved)) } : null;
+  return { rows, byCode: false, other };
+}
+
+/** Sends the planned delete. A 404 means the row is already gone; any other failure is the caller's. */
+export async function sendProviderDelete(ctx: AppContext, meeting: MeetingRow, plan: ProviderDeletePlan): Promise<void> {
+  const send = async (request: Promise<unknown>) => {
+    try { await request; } catch (error) { if (!notFound(error)) throw error; }
+  };
+  if (plan.byCode) return send(ctx.vexa.deleteMeeting(meeting.vexaPlatform!, meeting.vexaNativeMeetingId!));
+  for (const id of plan.rows) await send(ctx.vexa.deleteMeetingRow(id));
+}
+
+/** Whether the row the code resolves to is as it was before our delete. */
+export async function otherRowUntouched(ctx: AppContext, plan: ProviderDeletePlan): Promise<boolean> {
+  return !plan.other || deletionState(await rowOrNull(ctx, plan.other.id)) === plan.other.state;
 }
 
 /** The first thing the provider still holds for this meeting, or null once everything is verified gone. */
-export async function vexaPurgeGap(ctx: AppContext, meeting: MeetingRow, snapshot: VexaPurgeSnapshot): Promise<PurgeGap | null> {
+export async function vexaPurgeGap(ctx: AppContext, snapshot: VexaPurgeSnapshot): Promise<PurgeGap | null> {
   for (const id of snapshot.ids) {
-    const row = await rowOrNull(ctx, id);
-    // A planned row is removed outright (404). A terminal row stays as a tombstone that says it was purged.
-    if (row && row.data?.artifact_deletion?.state !== "completed") return "row_not_purged";
-    if ((await ctx.vexa.listRecordings({ meetingId: id })).recordings.length) return "recordings_remain";
-  }
-  if (meeting.vexaPlatform && meeting.vexaNativeMeetingId) {
-    try {
-      const transcript = await ctx.vexa.getTranscript(meeting.vexaPlatform, meeting.vexaNativeMeetingId);
-      // The code may now name a later meeting's row: only OUR rows' transcripts count.
-      if (snapshot.ids.includes(transcript.id) && transcript.segments?.length) return "transcript_remains";
-    } catch (error) {
-      if (!notFound(error)) throw error;
-    }
+    const gap = await rowGap(ctx, id, await rowOrNull(ctx, id));
+    if (gap) return gap;
   }
   return null;
 }

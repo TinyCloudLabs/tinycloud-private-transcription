@@ -13,7 +13,7 @@ import type { NormalizedTranscript } from "../domain/transcript.ts";
 import { recordCapture } from "./capture.ts";
 import { resetRecordingRecovery } from "./recording-recovery.ts";
 import { VexaHttpError } from "../providers/vexa/client.ts";
-import { providerDeleteTarget, purgeMeetingObjects, purgeObjectStore, snapshotVexaMeeting, unverified, vexaPurgeGap, type VexaPurgeSnapshot } from "./vexa-purge.ts";
+import { otherRowUntouched, planProviderDelete, purgeMeetingObjects, purgeObjectStore, sendProviderDelete, snapshotVexaMeeting, unverified, vexaPurgeGap, type VexaPurgeSnapshot } from "./vexa-purge.ts";
 import { CodeBusyError, meetingLockCodes, withVexaCodeLock } from "./vexa-code-lock.ts";
 import { sealSignalCapability } from "../providers/signal/capability.ts";
 import { wakeWebhookDelivery, webhookDeliveryValues } from "../webhooks/dispatcher.ts";
@@ -523,9 +523,10 @@ async function stopInSignal(ctx: AppContext, meeting: MeetingRow) {
  * after the provider is read back and every object prefix lists empty; anything unconfirmed (a 409 while the
  * bot is still stopping, a provider that kept data, an unreachable object store) throws a retryable
  * `provider_unavailable` and keeps the row so the owner's retry resumes. Idempotent: every provider
- * call tolerates "already gone". A 404 row (planned, or already removed) verifies as gone. The Vexa delete
- * addresses a meeting by CODE, which can recur: it is sent only when Vexa resolves the code to a row ptx
- * recorded for this meeting; otherwise it fails closed (`provider_row_mismatch`, `provider_row_unlinked`).
+ * call tolerates "already gone". A 404 row (planned, or already removed) verifies as gone. A meeting CODE can
+ * recur, so only rows ptx recorded for this meeting are ever deleted: by code while the code resolves to our
+ * row, otherwise by our row id once the row is checked to be this meeting's (`provider_row_not_ours`,
+ * `provider_row_unproven` and `provider_row_unlinked` fail closed).
  */
 const DELETION_LEASE_MS = 15_000;
 
@@ -577,26 +578,25 @@ export async function deleteMeeting(ctx: AppContext, meeting: MeetingRow): Promi
       const snapshot = await snapshotVexaMeeting(ctx, meeting, saved);
       if (!await saveDeletionSnapshot(ctx, meeting.id, deletionToken, saved, snapshot)) return;
       if (!await renewLease()) return;
-      // The delete addresses a meeting by code: send it only when Vexa resolves that code to our own row, and
-      // hold the per-code lock from that check until the delete returns, so no bot start for the same code
-      // can slip a newer row in between. A busy code aborts this attempt (retryable, nothing sent).
+      // The delete goes by code only when Vexa resolves that code to our own row, otherwise by our row id. Hold
+      // the per-code lock from that check until the delete returns, so no bot start for the same code can
+      // slip a newer row in between. A busy code aborts this attempt (retryable, nothing sent).
       const sent = await withVexaCodeLock(ctx, meeting.vexaPlatform, meetingLockCodes(meeting), "try", async () => {
-        const target = await providerDeleteTarget(ctx, meeting, snapshot);
-        const admitted = target === "nothing_to_delete" ? "skipped" : providerAlreadyAdmitted ? "already" : await admitProviderDeletion(ctx, meeting.id, deletionToken);
+        const plan = await planProviderDelete(ctx, meeting, snapshot);
+        const admitted = !plan.rows.length ? "skipped" : providerAlreadyAdmitted ? "already" : await admitProviderDeletion(ctx, meeting.id, deletionToken);
         if (admitted === "lost") return "lost" as const;
         if (admitted === "new") {
           try {
-            await ctx.vexa.deleteMeeting(meeting.vexaPlatform!, meeting.vexaNativeMeetingId!);
+            await sendProviderDelete(ctx, meeting, plan);
           } catch (e) {
-            if (!(e instanceof VexaHttpError && e.notFound)) {
-              ctx.log.warn("vexa deleteMeeting failed", { stage: "delete_provider", code: e instanceof VexaHttpError && e.conflict ? "provider_conflict" : "provider_unavailable" });
-              // A received HTTP rejection (409: the bot lifecycle still owns the row; or a 5xx) proves the
-              // delete was not performed, so release the admission and the fence for a later attempt. A
-              // timeout or transport loss is an unknown outcome and keeps the admission (fail closed).
-              if (e instanceof VexaHttpError) await releaseRejectedProviderDeletion(ctx, meeting.id, deletionToken);
-              throw new ApiError("provider_unavailable", "Could not delete the meeting from the capture provider");
-            }
+            ctx.log.warn("vexa deleteMeeting failed", { stage: "delete_provider", code: e instanceof VexaHttpError && e.conflict ? "provider_conflict" : "provider_unavailable" });
+            // A received HTTP rejection (409: the bot lifecycle still owns the row; or a 5xx) means the delete
+            // did not finish, so release the admission and the fence for a later attempt, which checks the rows
+            // again. A timeout or transport loss is an unknown outcome and keeps the admission (fail closed).
+            if (e instanceof VexaHttpError) await releaseRejectedProviderDeletion(ctx, meeting.id, deletionToken);
+            throw new ApiError("provider_unavailable", "Could not delete the meeting from the capture provider");
           }
+          if (!await otherRowUntouched(ctx, plan)) return "other_row_changed" as const;
         }
         return "sent" as const;
       });
@@ -604,9 +604,9 @@ export async function deleteMeeting(ctx: AppContext, meeting: MeetingRow): Promi
       if (!await renewLease()) return;
       // The receipt is not proof, and an admitted-but-unknown earlier attempt is not proof either: read
       // the provider back. Our row (the only handle on the owner's retry) stays until everything is gone.
-      const gap = await vexaPurgeGap(ctx, meeting, snapshot);
+      const gap = sent === "other_row_changed" ? sent : await vexaPurgeGap(ctx, snapshot);
       if (gap) {
-        ctx.log.warn("capture provider still holds the recording after delete", { stage: "delete_verify", code: gap });
+        ctx.log.warn("capture provider delete not confirmed", { stage: "delete_verify", code: gap });
         // Clear the admission so the next attempt sends the (idempotent) delete again, and free the fence.
         await releaseRejectedProviderDeletion(ctx, meeting.id, deletionToken);
         await releaseUnadmittedDeletion(ctx, meeting.id, deletionToken);
