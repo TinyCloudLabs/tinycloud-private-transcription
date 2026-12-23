@@ -307,11 +307,14 @@ transcript storage is an upsert and only the winning terminal transition emits a
   The row the code now names is never sent a delete and is compared before and after. A failed check answers 503
   and keeps our row: `provider_row_not_ours` (a fact differs), `provider_row_unproven` (a fact is missing),
   `provider_owner_unknown` (the row was gone before its owner was saved, so its objects cannot be checked),
-  `other_row_changed`, or `provider_row_unlinked` (no row recorded). The check
-  and the delete run under a Postgres advisory lock per platform + code that every bot start for that code
+  `other_row_changed`, or `provider_row_unlinked` (no row recorded). A meeting whose start ended before a row was
+  recorded is looked up in the provider's list first (same code or the exact URL sent, created while the meeting
+  could start, not recorded for another meeting): a row found is recorded and deleted the same way, none means
+  there is nothing to delete at the provider, and a row that fits two meetings answers `provider_row_unproven`.
+  The check and the delete run under a Postgres advisory lock per platform + code that every bot start for that code
   also takes (`withVexaCodeLock`), so a new meeting cannot start in between; a meeting is reachable by its stored
-  provider code and by the code its URL names, so both are locked (sorted, all or none). A delete that finds a
-  code busy aborts retryably having sent nothing, a start waits for it. The stop that precedes a delete of a
+  provider code and by the code its URL names (or the URL itself when it names none), so both are locked
+  (sorted, all or none). A delete that finds a code busy aborts retryably having sent nothing, a start waits for it. The stop that precedes a delete of a
   still-running meeting runs inside the same lock. The lock covers starts and deletes made through ptx. Other
   code-addressed stops are NOT inside it: a user or API stop (`stopMeeting`), the cleanup stop for a meeting
   cancelled while its bot was being dispatched, and the join-deadline stop (`meeting-job.ts`).

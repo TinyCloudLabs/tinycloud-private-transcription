@@ -1,12 +1,13 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import { eq, sql } from "drizzle-orm";
-import { meetings } from "../../src/db/schema.ts";
+import { meetings, projects } from "../../src/db/schema.ts";
 import { ApiError } from "../../src/domain/errors.ts";
 import { VexaHttpError } from "../../src/providers/vexa/client.ts";
 import type { ArtifactStore } from "../../src/services/artifact-retention.ts";
 import { deleteMeeting, getMeetingById } from "../../src/services/meetings.ts";
 import { toVexaPlatform } from "../../src/providers/vexa/platform-map.ts";
 import { meetingLockCodes, withVexaCodeLock } from "../../src/services/vexa-code-lock.ts";
+import { handleMeetingStart } from "../../src/worker/meeting-job.ts";
 import { emptyArtifactStore, startHarness, type Harness } from "./harness.ts";
 
 // TC-3136: deleting a meeting must purge the capture provider's copy and PROVE it. The mock Vexa mirrors
@@ -524,6 +525,196 @@ test("a meeting that reached Vexa but has no recorded Vexa row never deletes by 
   expect(deleteRequests()).toEqual([]);
   expect(store.deletes).toEqual([]);
   expect(await getMeetingById(h.ctx, m.id)).not.toBeNull();
+});
+
+// ---- A meeting whose start ended before ptx recorded a provider row. ----
+
+/** Undo what the start recorded, as when the provider made the row but its answer never reached us. */
+async function unrecorded(m: { id: string }, change: Partial<typeof meetings.$inferInsert> = {}) {
+  await h.ctx.db.update(meetings).set({ vexaPlatform: null, vexaMeetingId: null, vexaBotId: null, status: "failed", ...change }).where(eq(meetings.id, m.id));
+}
+const listRequests = () => h.vexa.requests.filter((r) => r.method === "GET" && r.path === "/meetings");
+/** A meeting that never reached the provider: failed right after it was queued. */
+async function neverStarted(room = `Never${++n}`) {
+  const id = `mtg_never${n}`;
+  const projectId = (await h.ctx.db.select({ id: projects.id }).from(projects))[0]!.id;
+  await h.ctx.db.insert(meetings).values({
+    id, projectId, platform: "jitsi", status: "failed", meetingUrl: `https://jitsi.local/${room}`, vexaNativeMeetingId: `${room}@jitsi.local`, endedAt: new Date(),
+  });
+  return id;
+}
+
+test("a provider row that was never recorded is found by the delete, purged and verified", async () => {
+  const m = await completed();
+  const store = new FakeStore(new Set(objectsFor(m)));
+  h.ctx.artifactStore = store;
+  await unrecorded(m);
+  expect((await remove(m.id)).status).toBe(204);
+  expect(m.vexa.data?.artifact_deletion).toMatchObject({ state: "completed" });
+  expect(m.vexa.recording).toBeUndefined();
+  expect([...store.objects]).toEqual([]);
+  expect(await getMeetingById(h.ctx, m.id)).toBeNull();
+});
+
+test("a found row is recorded, so a refused delete continues with it", async () => {
+  const m = await completed();
+  await unrecorded(m);
+  h.ctx.artifactStore = new FakeStore(new Set(objectsFor(m)), { failList: true });
+  await refused(m.id, "object_store_unavailable");
+  expect(await recordOf(m.id)).toMatchObject({ vexaPlatform: "jitsi", deletionSnapshot: { ids: [m.vexa.id], users: { [m.vexa.id]: 1 }, recordings: { [m.vexa.id]: [m.recordingId] } } });
+  const store = new FakeStore(new Set(objectsFor(m)));
+  h.ctx.artifactStore = store;
+  expect((await remove(m.id)).status).toBe(204);
+  expect([...store.objects]).toEqual([]);
+});
+
+test("every unrecorded row of one meeting is purged, by row id", async () => {
+  const { m1, m2 } = await sharedCode();
+  const store = new FakeStore(new Set([...objectsFor(m1), ...objectsFor(m2)]));
+  h.ctx.artifactStore = store;
+  await h.ctx.db.delete(meetings).where(eq(meetings.id, m1.id));
+  await unrecorded(m2);
+  expect((await remove(m2.id)).status).toBe(204);
+  expect(deleteRequests().map((r) => r.path)).toEqual([`/meetings/${m1.vexa.id}`, `/meetings/${m2.vexa.id}`]);
+  expect([...store.objects]).toEqual([]);
+});
+
+test("a bot still running on an unrecorded row is stopped first; the retry then purges it", async () => {
+  const m = await completed();
+  h.ctx.artifactStore = new FakeStore(new Set(objectsFor(m)));
+  await unrecorded(m);
+  m.vexa.status = "active";
+  expect((await remove(m.id)).status).toBe(503);
+  expect(m.vexa.status as string).toBe("stopping");
+  m.vexa.status = "completed";
+  expect((await remove(m.id)).status).toBe(204);
+  expect(m.vexa.data?.artifact_deletion).toMatchObject({ state: "completed" });
+});
+
+test("a meeting that never reached the provider deletes after one look at the provider's list, and sends no delete", async () => {
+  const id = await neverStarted();
+  const { artifactStore: _none, ...rest } = h.ctx; // needs no object store either
+  await deleteMeeting(rest, (await getMeetingById(h.ctx, id))!);
+  expect(await getMeetingById(h.ctx, id)).toBeNull();
+  expect(listRequests().length).toBe(1);
+  expect(deleteRequests()).toEqual([]);
+});
+
+test("a provider that cannot be searched keeps the meeting for a retry", async () => {
+  const id = await neverStarted();
+  const original = h.ctx.vexa.listMeetings.bind(h.ctx.vexa);
+  h.ctx.vexa.listMeetings = async () => { throw new VexaHttpError(502); };
+  try {
+    expect((await remove(id)).status).toBe(503);
+    expect(await recordOf(id)).toMatchObject({ dispatchBlocked: false, deletionToken: null });
+  } finally {
+    h.ctx.vexa.listMeetings = original;
+  }
+  expect((await remove(id)).status).toBe(204);
+});
+
+test("rows of other meetings on the same code are left alone: one recorded for another meeting, one from long before", async () => {
+  const room = `Never${++n}`;
+  const recorded = await completed(room);
+  const old = await completed(room);
+  old.vexa.created_at = at(old.vexa.created_at, -HOUR);
+  await h.ctx.db.delete(meetings).where(eq(meetings.id, old.id));
+  const before = [contents(recorded), contents(old)];
+  const id = await neverStarted(room);
+  expect((await remove(id)).status).toBe(204);
+  expect(deleteRequests()).toEqual([]);
+  expect([contents(recorded), contents(old)]).toEqual(before);
+});
+
+test("a row that fits two meetings without a recorded row is not deleted; one that captured nothing does not hold them up", async () => {
+  const { m1, m2 } = await sharedCode();
+  h.ctx.artifactStore = new FakeStore(new Set([...objectsFor(m1), ...objectsFor(m2)]));
+  h.vexa.meetings.delete(`${m2.platform}/${m2.native}`);
+  await unrecorded(m1);
+  await unrecorded(m2);
+  const before = contents(m1);
+  await refused(m1.id, "provider_row_unproven");
+  await refused(m2.id, "provider_row_unproven");
+  expect(contents(m1)).toEqual(before);
+  Object.assign(m1.vexa, { status: "failed", start_time: null, segments: [], recording: undefined });
+  expect((await remove(m1.id)).status).toBe(204);
+  expect(deleteRequests()).toEqual([]);
+  // Only M2 is left to fit that row now, so its delete takes the row with it.
+  expect((await remove(m2.id)).status).toBe(204);
+  expect(m1.vexa.data?.artifact_deletion).toMatchObject({ state: "completed" });
+});
+
+test("an unrecorded row is found behind more than a page of newer rows, also when a row finishes between pages", async () => {
+  const m = await completed();
+  h.ctx.artifactStore = new FakeStore(new Set(objectsFor(m)));
+  await unrecorded(m);
+  const newer = (id: number, status: "completed" | "active") => h.vexa.retired.set(id, {
+    ...structuredClone(m.vexa), id, native_meeting_id: `other-${id}`, constructed_meeting_url: `https://jitsi.local/other-${id}`,
+    status, start_time: null, created_at: at(m.vexa.created_at, HOUR + id),
+  });
+  // 100 rows are ahead of ours, the first in progress: our row opens page 2 unless that one finishes meanwhile.
+  for (let i = 0; i < 100; i++) newer(900_000 + i, i ? "completed" : "active");
+  const original = h.ctx.vexa.listMeetings.bind(h.ctx.vexa);
+  h.ctx.vexa.listMeetings = async (opts) => {
+    const page = await original(opts);
+    if (opts.offset === 0) Object.assign(h.vexa.retired.get(900_000)!, { status: "completed", created_at: at(m.vexa.created_at, -2 * HOUR) });
+    return page;
+  };
+  try {
+    expect((await remove(m.id)).status).toBe(204);
+  } finally {
+    h.ctx.vexa.listMeetings = original;
+    for (let i = 0; i < 100; i++) h.vexa.retired.delete(900_000 + i);
+  }
+  expect(m.vexa.data?.artifact_deletion).toMatchObject({ state: "completed" });
+});
+
+test("a link that names no code is matched by the exact URL we sent", async () => {
+  const m = await completed();
+  h.ctx.artifactStore = new FakeStore(new Set(objectsFor(m)));
+  await unrecorded(m, { vexaNativeMeetingId: null });
+  expect((await remove(m.id)).status).toBe(204);
+  expect(deleteRequests().map((r) => r.path)).toEqual([`/meetings/${m.vexa.id}`]);
+  expect(m.vexa.data?.artifact_deletion).toMatchObject({ state: "completed" });
+});
+
+test("a start that waited behind a delete of the same meeting makes no bot", async () => {
+  const id = await neverStarted();
+  await h.ctx.db.update(meetings).set({ status: "queued", endedAt: null }).where(eq(meetings.id, id));
+  // A queued meeting whose row an unfinished delete already found is not started either.
+  await h.ctx.db.update(meetings).set({ vexaPlatform: "jitsi" }).where(eq(meetings.id, id));
+  await handleMeetingStart(h.ctx, id);
+  await h.ctx.db.update(meetings).set({ vexaPlatform: null }).where(eq(meetings.id, id));
+  const row = await recordOf(id);
+  const holding = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const held = withVexaCodeLock(h.ctx, "jitsi", meetingLockCodes(row), "try", async () => { holding.resolve(); await release.promise; });
+  await holding.promise;
+  const start = handleMeetingStart(h.ctx, id);
+  await h.waitFor(async () => (await h.ctx.db.execute(sql`select 1 from pg_locks where locktype = 'advisory' and not granted`)).length > 0);
+  await h.ctx.db.delete(meetings).where(eq(meetings.id, id));
+  release.resolve();
+  await Promise.all([held, start]);
+  expect(h.vexa.requests.filter((r) => r.method === "POST" && r.path === "/bots")).toEqual([]);
+});
+
+test("a meeting stopped while its bot was being made still records the provider row", async () => {
+  const id = await neverStarted();
+  await h.ctx.db.update(meetings).set({ status: "queued", endedAt: null }).where(eq(meetings.id, id));
+  const original = h.ctx.vexa.createBot.bind(h.ctx.vexa);
+  h.ctx.vexa.createBot = async (body) => {
+    const created = await original(body);
+    await h.ctx.db.update(meetings).set({ status: "cancelled", endedAt: new Date() }).where(eq(meetings.id, id));
+    return created;
+  };
+  try {
+    await handleMeetingStart(h.ctx, id);
+  } finally {
+    h.ctx.vexa.createBot = original;
+  }
+  const made = [...h.vexa.meetings.values()].find((row) => row.native_meeting_id === (`Never${n}@jitsi.local`))!;
+  expect(await recordOf(id)).toMatchObject({ status: "cancelled", vexaPlatform: "jitsi", vexaBotId: made.bot_container_id });
+  expect(made.status).toBe("stopping");
 });
 
 test("a delete is refused while a bot start for the same code is in flight, and a retry then deletes only the older row (R1)", async () => {

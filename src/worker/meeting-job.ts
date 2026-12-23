@@ -110,7 +110,7 @@ export async function handleMeetingStart(ctx: AppContext, meetingId: string, att
       // Held across the provider call: a code-addressed delete of an older meeting on the same code is
       // refused while this start is in flight, and afterwards sees the newer row instead of purging it
       // (TC-3136). A start waits behind a delete's short check-and-send.
-      const created = await withVexaCodeLock(ctx, vexaPlatform, meetingLockCodes(meeting), "wait", () => ctx.vexa.createBot({
+      const created = await withVexaCodeLock(ctx, vexaPlatform, meetingLockCodes(meeting), "wait", async () => !await mayStart(ctx, meetingId) ? null : ctx.vexa.createBot({
         platform: vexaPlatform,
         native_meeting_id: meeting.vexaNativeMeetingId,
         meeting_url: meeting.meetingUrl,
@@ -126,6 +126,7 @@ export async function handleMeetingStart(ctx: AppContext, meetingId: string, att
         // participant presence does not veto Vexa's silence verdict.
         automatic_leave: { max_time_left_alone: ctx.config.vexa.maxTimeLeftAloneMs },
       }));
+      if (!created) return;
       // Prefer our already-validated, request-derived identity. A provider-derived replacement is
       // retained only when it is a narrow opaque identifier, never arbitrary returned text/URLs.
       const vexaNativeMeetingId = created.native_meeting_id === meeting.vexaNativeMeetingId
@@ -139,13 +140,14 @@ export async function handleMeetingStart(ctx: AppContext, meetingId: string, att
         silence_timeout_ms: ctx.config.vexa.maxTimeLeftAloneMs,
         live_transcription_requested: !usesAttributedCapture(ctx, meeting),
       });
-      const { meeting: updated, changed } = await transition(ctx, dispatched, "joining", {
+      const providerRow = {
         // Platform is request-derived and allowlisted. A provider response must not replace it.
         vexaPlatform,
         vexaNativeMeetingId,
         ...(vexaMeetingId ? { vexaMeetingId } : {}),
         ...(safeVexaBotId(created.bot_container_id) ? { vexaBotId: safeVexaBotId(created.bot_container_id) } : {}),
-      });
+      };
+      const { meeting: updated, changed } = await transition(ctx, dispatched, "joining", providerRow);
       if (changed) {
         ctx.log.info("bot dispatched", { meetingId, stage: "dispatch_admitted" });
         await setDispatchFallback(ctx, meetingId, new Date(Date.now() + ctx.config.joinDispatchFallbackSeconds * 1000));
@@ -153,9 +155,11 @@ export async function handleMeetingStart(ctx: AppContext, meetingId: string, att
         // Worker-side join deadline: Vexa's awaiting_admission timeout is opaque, so a never-admitted
         // bot needs a backstop. It fires at the dispatch fallback; the first observation starts the real clock.
         await ctx.queue.push({ type: "meeting.join_deadline", meetingId }, ctx.config.joinDispatchFallbackSeconds * 1000);
-      } else if (updated.status === "cancelled" && vexaNativeMeetingId) {
-        // Stopped while we were dispatching the bot: don't leave it orphaned in Vexa.
-        await ctx.vexa.stopBot(vexaPlatform, vexaNativeMeetingId).catch(() => {});
+      } else {
+        // Stopped while we were dispatching the bot: record its provider row anyway, for a later delete, and
+        // don't leave it orphaned in Vexa.
+        await ctx.db.update(meetings).set(providerRow).where(and(eq(meetings.id, meetingId), isNull(meetings.vexaPlatform)));
+        if (updated.status === "cancelled" && vexaNativeMeetingId) await ctx.vexa.stopBot(vexaPlatform, vexaNativeMeetingId).catch(() => {});
       }
     } catch (e) {
       await handleStartError(ctx, meeting, e, attempt, continueStart);
@@ -166,6 +170,15 @@ export async function handleMeetingStart(ctx: AppContext, meetingId: string, att
     // chain on the next heartbeat instead of waiting out the TTL.
     if (!chainAlive) await ctx.queue.releaseStartLease(meetingId, token).catch(() => {});
   }
+}
+
+/**
+ * Read under the code lock: waiting for it can outlast a stop or a delete of this meeting, and no bot may start
+ * after either. A queued meeting has a provider row only when an unfinished delete found and recorded it.
+ */
+async function mayStart(ctx: AppContext, meetingId: string): Promise<boolean> {
+  const meeting = await getMeetingById(ctx, meetingId);
+  return meeting?.status === "queued" && !meeting.dispatchBlocked && !meeting.vexaPlatform;
 }
 
 type ContinueStart = (delayMs: number, nextAttempt: number) => Promise<void>;

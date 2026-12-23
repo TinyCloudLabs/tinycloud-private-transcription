@@ -1,4 +1,6 @@
+import { and, eq, inArray, ne, or } from "drizzle-orm";
 import type { AppContext } from "../context.ts";
+import { meetings } from "../db/schema.ts";
 import { ApiError } from "../domain/errors.ts";
 import { VexaHttpError } from "../providers/vexa/client.ts";
 import { artifactStoreFromConfig, linkedVexaMeetingIds, type ArtifactStore } from "./artifact-retention.ts";
@@ -93,7 +95,8 @@ export function ownRowRefusal(meeting: MeetingRow, row: VexaMeetingResponse, sav
   if (row.bot_container_id && meeting.vexaBotId && row.bot_container_id !== meeting.vexaBotId) return notOurs("row_bot");
   if (!Number.isNaN(created) && !createdForMeeting(meeting, created)) return notOurs("row_created");
   if (row.shared !== false || !validId(row.user_id)) return unproven("row_owner_missing");
-  if (!row.native_meeting_id || !meeting.vexaNativeMeetingId) return unproven("row_code_missing");
+  // A link that names no code (Teams) leaves ours empty; then the row must carry the exact URL we sent.
+  if (!row.native_meeting_id || (!meeting.vexaNativeMeetingId && row.constructed_meeting_url !== meeting.meetingUrl)) return unproven("row_code_missing");
   if (Number.isNaN(created)) return unproven("row_created_missing");
   return null;
 }
@@ -128,6 +131,60 @@ export async function snapshotVexaMeeting(ctx: AppContext, meeting: MeetingRow, 
     recordings[id] = [...new Set([...(stored?.recordings[id] ?? []), ...live])].filter(validId).sort((a, b) => a - b);
   }
   return { ids, users, recordings };
+}
+
+const PAGE = 100;
+/** Rows read twice between pages, so one that moves up while we read (a bot that just finished) is not skipped. */
+const PAGE_OVERLAP = 20;
+const isTerminalRow = (row: VexaMeetingResponse) => row.status === "completed" || row.status === "failed";
+
+/**
+ * The provider rows made for a meeting whose start ended before ptx recorded one (the create call timed out
+ * or was refused after the row was made, or the worker stopped in between): same user and platform, our code
+ * or our exact URL, created while this meeting could be dispatched, not deleted yet, and not recorded for
+ * another ptx meeting. An empty list is the proof that there is nothing to delete at the provider. Call it
+ * under the code lock with the meeting fenced, so no start for it is running or can follow.
+ */
+export async function findUnrecordedRows(ctx: AppContext, meeting: MeetingRow, platform: string): Promise<VexaMeetingResponse[]> {
+  const code = meeting.vexaNativeMeetingId;
+  const found = new Map<number, VexaMeetingResponse>();
+  for (let offset = 0; ; offset += PAGE - PAGE_OVERLAP) {
+    const page = (await ctx.vexa.listMeetings({ platform, limit: PAGE, offset })).meetings;
+    for (const row of page) {
+      const created = vexaTime(row.created_at);
+      if (row.shared !== false || !((code && row.native_meeting_id === code) || row.constructed_meeting_url === meeting.meetingUrl)) continue;
+      if (Number.isNaN(created) || createdForMeeting(meeting, created)) found.set(row.id, row);
+    }
+    // Past the rows in progress the list runs from new to old, by a time that is never before the creation time.
+    const last = page.at(-1);
+    if (page.length < PAGE || !last || (isTerminalRow(last) && vexaTime(last.start_time ?? last.created_at) < meeting.createdAt.getTime() - ROW_CREATED_SLACK_MS)) break;
+  }
+  if (!found.size) return [];
+  const codes = [code, ...[...found.values()].map((row) => row.native_meeting_id)].filter((value): value is string => !!value);
+  const others = (await ctx.db.select().from(meetings).where(and(ne(meetings.id, meeting.id), eq(meetings.platform, meeting.platform),
+    or(eq(meetings.meetingUrl, meeting.meetingUrl), inArray(meetings.vexaNativeMeetingId, codes)))))
+    .map((other) => ({ other, ids: [...linkedVexaMeetingIds(other), ...(other.deletionSnapshot?.ids ?? [])] }));
+  const rows: VexaMeetingResponse[] = [];
+  for (const listed of found.values()) {
+    const created = vexaTime(listed.created_at);
+    const near = others.filter(({ other }) => createdForMeeting(other, created));
+    if (near.some(({ ids }) => ids.includes(listed.id))) continue; // recorded for that meeting
+    const row = await rowOrNull(ctx, listed.id); // the list leaves out the deletion marker
+    if (!row || !await rowGap(ctx, row.id, row)) continue;
+    if (near.some(({ ids }) => !ids.length)) {
+      // Another meeting without a recorded row fits as well. A row that never captured anything holds nothing
+      // of either meeting; any other row cannot be told apart, so nothing is deleted.
+      if (await capturedNothing(ctx, row)) continue;
+      ctx.log.warn("capture provider row is not proven to be this meeting's", { meetingId: meeting.id, stage: "delete_row_check", code: "row_shared_window" });
+      throw unverified("provider_row_unproven");
+    }
+    rows.push(row);
+  }
+  return rows;
+}
+
+async function capturedNothing(ctx: AppContext, row: VexaMeetingResponse): Promise<boolean> {
+  return isTerminalRow(row) && !row.start_time && !await contentGap(ctx, row.id);
 }
 
 function prefixesOf(snapshot: VexaPurgeSnapshot): string[] {
@@ -177,6 +234,11 @@ const purged = (row: VexaMeetingResponse) => row.data?.artifact_deletion?.state 
 async function rowGap(ctx: AppContext, id: number, row: VexaMeetingResponse | null): Promise<PurgeGap | null> {
   // A planned row is removed outright (404). A terminal row stays as a tombstone that says it was purged.
   if (row && !purged(row)) return "row_not_purged";
+  return contentGap(ctx, id);
+}
+
+/** A recording or transcript Vexa still serves under one row id. */
+async function contentGap(ctx: AppContext, id: number): Promise<PurgeGap | null> {
   if ((await ctx.vexa.listRecordings({ meetingId: id })).recordings.length) return "recordings_remain";
   try {
     if ((await ctx.vexa.getTranscriptById(id)).segments?.length) return "transcript_remains";
@@ -212,8 +274,8 @@ export async function planProviderDelete(ctx: AppContext, meeting: MeetingRow, s
   const rows = holding.map((row) => row.id);
   if (!rows.length) return { rows, byCode: false, other: null };
   let resolved: number | null = null;
-  try {
-    resolved = (await ctx.vexa.getTranscript(meeting.vexaPlatform!, meeting.vexaNativeMeetingId!)).id;
+  if (meeting.vexaNativeMeetingId) try {
+    resolved = (await ctx.vexa.getTranscript(meeting.vexaPlatform!, meeting.vexaNativeMeetingId)).id;
   } catch (error) {
     if (!notFound(error)) throw error;
   }

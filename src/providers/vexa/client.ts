@@ -141,6 +141,15 @@ export class VexaClient {
     return this.request<VexaMeetingResponse>("GET", `/meetings/${meetingId}`);
   }
 
+  /**
+   * GET /meetings → one page (at most 100) of our user's rows on a platform: rows in progress first, then newest
+   * first. The answer has no `has_more`: a page shorter than `limit` is the last one.
+   */
+  listMeetings(opts: { platform: string; limit: number; offset: number }) {
+    const query = new URLSearchParams({ platform: opts.platform, limit: String(opts.limit), offset: String(opts.offset) });
+    return this.request<{ meetings: VexaMeetingResponse[] }>("GET", `/meetings?${query}`);
+  }
+
   botStatus() {
     return this.request<VexaBotStatusResponse>("GET", "/bots/status");
   }

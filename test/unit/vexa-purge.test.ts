@@ -4,6 +4,7 @@ import type { VexaMeetingResponse } from "../../src/providers/vexa/types.ts";
 import { ownRowRefusal } from "../../src/services/vexa-purge.ts";
 
 const meeting = {
+  meetingUrl: "https://meet.google.com/abc-defg-hij",
   vexaPlatform: "google_meet", vexaNativeMeetingId: "abc-defg-hij", vexaBotId: "mtg-41-aaaaaaaa",
   createdAt: new Date("2026-03-01T10:00:00Z"), startedAt: new Date("2026-03-01T10:02:00Z"), endedAt: new Date("2026-03-01T11:00:00Z"),
 } as MeetingRow;
@@ -44,6 +45,13 @@ test.each([
 
 test("our own missing code is not proof either", () => {
   expect(check({}, undefined, { vexaNativeMeetingId: null })).toEqual({ reason: "provider_row_unproven", check: "row_code_missing" });
+});
+
+test("when our link names no code, the row must carry the exact URL we sent", () => {
+  const url = { constructed_meeting_url: meeting.meetingUrl };
+  expect(check(url, undefined, { vexaNativeMeetingId: null })).toBeNull();
+  expect(check({ constructed_meeting_url: `${meeting.meetingUrl}?x` }, undefined, { vexaNativeMeetingId: null })).toMatchObject({ check: "row_code_missing" });
+  expect(check({ ...url, native_meeting_id: "abc-defg-hik" })).toMatchObject({ check: "row_code" }); // a known code always decides
 });
 
 test("a bot id missing on either side is allowed when the rest fits", () => {
