@@ -70,7 +70,7 @@ export const meetings = pgTable(
     /** Renewable owner lease makes a crash between fencing and provider work recoverable. */
     deletionOwnerId: text("deletion_owner_id"),
     deletionLeaseAt: timestamp("deletion_lease_at", { withTimezone: true }),
-    /** Set immediately before an external delete. A replacement reconciles it, never repeats it. */
+    /** Set immediately before an external delete. A replacement cannot know its outcome. */
     deletionProviderAdmittedAt: timestamp("deletion_provider_admitted_at", { withTimezone: true }),
     /**
      * TC-3136: what the capture provider held for this meeting (Vexa row ids, owner, recording ids), captured

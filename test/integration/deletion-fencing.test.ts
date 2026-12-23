@@ -24,12 +24,12 @@ test("a stale delete owner cannot erase a successor's state, and a successor tha
   const b = { ...h.ctx, attributedWorkerId: "delete-owner-b" };
   const c = { ...h.ctx, attributedWorkerId: "delete-owner-c" };
   await h.vexa.control(meeting.vexaPlatform!, meeting.vexaNativeMeetingId!, { planned: true });
-  const original = h.ctx.vexa.deleteMeeting.bind(h.ctx.vexa);
+  const original = h.ctx.vexa.deleteMeetingRow.bind(h.ctx.vexa);
   let calls = 0;
   let unblock: (() => void) | undefined;
   let admitted!: () => void;
   const providerAdmitted = new Promise<void>((resolve) => { admitted = resolve; });
-  h.ctx.vexa.deleteMeeting = async (...args) => {
+  h.ctx.vexa.deleteMeetingRow = async (...args) => {
     calls++;
     if (calls > 1) return original(...args);
     admitted();
@@ -42,8 +42,8 @@ test("a stale delete owner cannot erase a successor's state, and a successor tha
     // Simulate A's lease expiring while its provider DELETE is in flight.
     await h.ctx.db.update(meetings).set({ deletionLeaseAt: new Date(Date.now() - 16_000) })
       .where(eq(meetings.id, meeting.id));
-    // B sees an admitted delete of unknown outcome. It must not trust it (the provider still holds the
-    // row), must not send a second delete, and must not drop our row.
+    // B finds A's delete still in flight. It must not trust it (the provider still holds the row), must not
+    // send a second delete beside it, and must not drop our row.
     await expect(deleteMeeting(b, (await getMeetingById(h.ctx, meeting.id))!)).rejects.toMatchObject({ code: "provider_unavailable" });
     expect(calls).toBe(1);
     unblock?.();
@@ -55,21 +55,21 @@ test("a stale delete owner cannot erase a successor's state, and a successor tha
     // A's own in-flight delete did purge the row, so C finds nothing left at the provider and sends no more.
     expect(calls).toBe(1);
   } finally {
-    h.ctx.vexa.deleteMeeting = original;
+    h.ctx.vexa.deleteMeetingRow = original;
   }
 });
 
 test("a received provider rejection releases an uncompleted fence for later work", async () => {
   const meeting = await started("DeleteRejected");
   const owner = { ...h.ctx, attributedWorkerId: "delete-owner-rejected" };
-  const original = h.ctx.vexa.deleteMeeting.bind(h.ctx.vexa);
-  h.ctx.vexa.deleteMeeting = async () => { throw new VexaHttpError(500); };
+  const original = h.ctx.vexa.deleteMeetingRow.bind(h.ctx.vexa);
+  h.ctx.vexa.deleteMeetingRow = async () => { throw new VexaHttpError(500); };
   try {
     await expect(deleteMeeting(owner, meeting)).rejects.toMatchObject({ code: "provider_unavailable" });
     const [row] = await h.ctx.db.select().from(meetings).where(eq(meetings.id, meeting.id));
     expect(row).toMatchObject({ dispatchBlocked: false, deletionToken: null, deletionOwnerId: null, deletionProviderAdmittedAt: null });
   } finally {
-    h.ctx.vexa.deleteMeeting = original;
+    h.ctx.vexa.deleteMeetingRow = original;
   }
 });
 
@@ -83,15 +83,15 @@ test("a crash before provider admission is safely taken over with one provider d
     deletionLeaseAt: new Date(Date.now() - 16_000),
     deletionProviderAdmittedAt: null,
   }).where(eq(meetings.id, meeting.id));
-  const original = h.ctx.vexa.deleteMeeting.bind(h.ctx.vexa);
+  const original = h.ctx.vexa.deleteMeetingRow.bind(h.ctx.vexa);
   let calls = 0;
   await h.vexa.control(meeting.vexaPlatform!, meeting.vexaNativeMeetingId!, { planned: true });
-  h.ctx.vexa.deleteMeeting = async (...args) => { calls++; return original(...args); };
+  h.ctx.vexa.deleteMeetingRow = async (...args) => { calls++; return original(...args); };
   try {
     await deleteMeeting(successor, meeting);
     expect(calls).toBe(1);
     expect(await getMeetingById(h.ctx, meeting.id)).toBeNull();
   } finally {
-    h.ctx.vexa.deleteMeeting = original;
+    h.ctx.vexa.deleteMeetingRow = original;
   }
 });

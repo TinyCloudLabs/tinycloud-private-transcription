@@ -107,9 +107,8 @@ export async function handleMeetingStart(ctx: AppContext, meetingId: string, att
     if (meeting.platform === "signal") return await handleSignalStart(ctx, meeting, attempt, continueStart);
     const vexaPlatform = toVexaPlatform(meeting.platform as Exclude<Platform, "signal">);
     try {
-      // Held across the provider call: a code-addressed delete of an older meeting on the same code is
-      // refused while this start is in flight, and afterwards sees the newer row instead of purging it
-      // (TC-3136). A start waits behind a delete's short check-and-send.
+      // Held across the provider call: the stop and delete of an older meeting on the same code are refused
+      // while this start is in flight (TC-3136). A start waits behind a delete's short check-and-send.
       const created = await withVexaCodeLock(ctx, vexaPlatform, meetingLockCodes(meeting), "wait", () => ctx.vexa.createBot({
         platform: vexaPlatform,
         native_meeting_id: meeting.vexaNativeMeetingId,

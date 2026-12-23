@@ -208,17 +208,18 @@ describe("happy path: create -> joined -> completed -> transcript + webhook", ()
   });
 
   test("DELETE purges Vexa's copy (verified read-back) and removes our record", async () => {
+    const rowId = h.vexa.meetings.get(`jitsi/${nativeId}`)!.id;
     const r = await h.api(`/v1/meetings/${id}`, { method: "DELETE" });
     expect(r.status).toBe(204);
     expect((await h.api(`/v1/meetings/${id}`)).status).toBe(404);
-    expect(h.vexa.requests.some((q) => q.method === "DELETE" && q.path === `/meetings/jitsi/${encodeURIComponent(nativeId)}`)).toBe(true);
+    expect(h.vexa.requests.filter((q) => q.method === "DELETE" && q.path.startsWith("/meetings/")).map((q) => q.path)).toEqual([`/meetings/${rowId}`]);
     // The completed row stays at Vexa only as a content-free tombstone: transcript and recording are gone.
     const tombstone = h.vexa.meetings.get(`jitsi/${nativeId}`)!;
     expect(tombstone.data?.artifact_deletion).toMatchObject({ state: "completed" });
     expect(tombstone.segments).toEqual([]);
     // A planned row is removed outright:
     await h.vexa.control("jitsi", nativeId, { planned: true });
-    await h.ctx.vexa.deleteMeeting("jitsi", nativeId);
+    await h.ctx.vexa.deleteMeetingRow(rowId);
     expect(h.vexa.meetings.has(`jitsi/${nativeId}`)).toBe(false);
   });
 });
