@@ -263,6 +263,20 @@ test("a snapshot saved by an earlier attempt and an already purged row: leftover
   expect(deleteRequests().map((r) => r.path)).toEqual([`/meetings/${m.vexa.id}`]);
 });
 
+test("a retry whose provider row is gone still empties the prefixes from the rows and owner saved earlier", async () => {
+  const m = await completed();
+  const store = new FakeStore(new Set(objectsFor(m)));
+  h.ctx.artifactStore = store;
+  await h.ctx.db.update(meetings).set({
+    vexaMeetingId: null, vexaBotId: null,
+    deletionSnapshot: { ids: [m.vexa.id], users: { [m.vexa.id]: m.vexa.user_id }, recordings: { [m.vexa.id]: [m.recordingId] } },
+  }).where(eq(meetings.id, m.id));
+  h.vexa.meetings.delete(`${m.platform}/${m.native}`);
+  expect(await refusal(m.id)).toBeNull();
+  expect([...store.objects]).toEqual([]);
+  expect(deleteRequests()).toEqual([]);
+});
+
 test("each thing the provider still serves after its delete keeps our row, by name; once it is gone the retry finishes", async () => {
   const m = await completed();
   h.ctx.artifactStore = new FakeStore(new Set(objectsFor(m)));
