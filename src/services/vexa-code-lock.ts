@@ -57,11 +57,14 @@ function freeSlot(): void {
 
 export type LockCodes = string | null | readonly (string | null)[];
 
-/** The codes a meeting can be reached by: its stored provider code and the code its URL names. */
+/**
+ * The codes a meeting can be reached by: its stored provider code and the code its URL names. A URL that names
+ * no code (a Teams link: the provider derives one) stands for itself, so its start and its delete still meet.
+ */
 export function meetingLockCodes(meeting: { meetingUrl: string; vexaNativeMeetingId: string | null }): string[] {
   let fromUrl: string | null = null;
   try { fromUrl = detectPlatform(meeting.meetingUrl).nativeMeetingId; } catch { /* a stored URL that no longer parses names no code */ }
-  return [meeting.vexaNativeMeetingId, fromUrl].filter((code): code is string => code !== null);
+  return [meeting.vexaNativeMeetingId, fromUrl ?? meeting.meetingUrl].filter((code): code is string => code !== null);
 }
 
 export async function withVexaCodeLock<T>(ctx: AppContext, platform: string, codes: LockCodes, mode: "wait" | "try", fn: () => Promise<T>): Promise<T> {

@@ -299,18 +299,26 @@ transcript storage is an upsert and only the winning terminal transition emits a
   (`s3:prefix` condition; a bucket-wide list is denied) and delete only under them. An unset endpoint or an
   unprovisioned credential makes DELETE fail retryable (`object_store_unconfigured` / `object_store_unavailable`) before anything is
   sent, never a skip. What Vexa held (row ids, owner, recording ids; numbers only) is saved on our row at the
-  first attempt (`meetings.deletion_snapshot`) so a retry still checks every object prefix. Vexa's delete
-  addresses a meeting by platform + code, and one Vexa user serves every project, so a recurring code can name
-  a later meeting's row: ptx sends the delete only when Vexa resolves the code to a row recorded for THIS
-  meeting, else it fails closed (`provider_row_mismatch`, `provider_row_unlinked`) and keeps our row. The check
-  and the delete run under a Postgres advisory lock per platform + code that every bot start for that code
+  first attempt (`meetings.deletion_snapshot`) so a retry still checks every object prefix. Vexa's delete by
+  platform + code reaches the newest row for that code, and a recurring code can name a later meeting's row. So
+  ptx uses it only while Vexa resolves the code to the row recorded for THIS meeting. Otherwise it deletes a
+  recording by its own provider row (`DELETE /meetings/{row id}`). Every delete first checks that the row is this
+  meeting's: owner, platform, code, bot id where both sides have one, and a creation time that fits the meeting.
+  The row the code now names is never sent a delete and is compared before and after. A failed check answers 503
+  and keeps our row: `provider_row_not_ours` (a fact differs), `provider_row_unproven` (a fact is missing),
+  `provider_owner_unknown` (the row was gone before its owner was saved, so its objects cannot be checked),
+  `other_row_changed`, or `provider_row_unlinked` (no row recorded). A meeting whose start ended before a row was
+  recorded is looked up in the provider's list first (same code or the exact URL sent, created while the meeting
+  could start, not recorded for another meeting): a row found is recorded and deleted the same way, none means
+  there is nothing to delete at the provider, and a row that fits two meetings answers `provider_row_unproven`.
+  The check and the delete run under a Postgres advisory lock per platform + code that every bot start for that code
   also takes (`withVexaCodeLock`), so a new meeting cannot start in between; a meeting is reachable by its stored
-  provider code and by the code its URL names, so both are locked (sorted, all or none). A delete that finds a
-  code busy aborts retryably having sent nothing, a start waits for it. The stop that precedes a delete of a
+  provider code and by the code its URL names (or the URL itself when it names none), so both are locked
+  (sorted, all or none). A delete that finds a code busy aborts retryably having sent nothing, a start waits for it. The stop that precedes a delete of a
   still-running meeting runs inside the same lock. The lock covers starts and deletes made through ptx. Other
   code-addressed stops are NOT inside it: a user or API stop (`stopMeeting`), the cleanup stop for a meeting
   cancelled while its bot was being dispatched, and the join-deadline stop (`meeting-job.ts`).
-  An upstream delete-by-row-id would remove the race entirely. Backups expire under the provider's retention.
+  Backups expire under the provider's retention.
 - **Jitsi live validation** is marked pending upstream; it works against docker-jitsi-meet stable-11146-2
   (bot needs `https://` + hostname + a trusted cert).
 - **Live Vexa STT backend wiring and two-speaker/late-joiner acceptance remain deferred follow-ups**:
